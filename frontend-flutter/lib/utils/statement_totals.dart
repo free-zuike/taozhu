@@ -13,7 +13,20 @@ double saleTotalOf(
   required bool perRound,
   required double Function(double) round,
 }) {
-  var t = 0.0;
+  return saleTotalsOf(sales, from, to, perRound: perRound, round: round).net;
+}
+
+/// 出货/退货拆分（退货=负金额行，数量为负）：页面"出货合计"只显示正数，
+/// 退货单独显示；欠款仍按 net（正+负）计算。
+({double gross, double returns, double net}) saleTotalsOf(
+  List<Map<String, dynamic>> sales,
+  String from,
+  String to, {
+  required bool perRound,
+  required double Function(double) round,
+}) {
+  var gross = 0.0;
+  var returns = 0.0;
   for (final s in sales) {
     final orderDate = _dateOf(s['happened_at']);
     for (final it in ((s['items'] as List?) ?? []).cast<Map<String, dynamic>>()) {
@@ -21,11 +34,16 @@ double saleTotalOf(
       final d = id.length >= 10 ? id.substring(0, 10) : orderDate;
       if (d.compareTo(from) >= 0 && d.compareTo(to) <= 0) {
         final v = (it['amount'] as num?)?.toDouble() ?? 0;
-        t += perRound ? round(v) : v;
+        final rv = perRound ? round(v) : v;
+        if (rv < 0) {
+          returns += rv;
+        } else {
+          gross += rv;
+        }
       }
     }
   }
-  return t;
+  return (gross: gross, returns: returns, net: gross + returns);
 }
 
 /// 收款/减免合计：key=amount（实收）| waived（减免）。

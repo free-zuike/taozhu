@@ -59,6 +59,8 @@ class _Row {
   String? itemId;
   String? priceId;
   double quantity = 0;
+  /// 退货行：数量/金额为负（库存加回、欠款减少；日期按行独立，可补录前几天）
+  bool isReturn = false;
   double salePrice = 0;
   String happenedAt = ''; // 该行商品的独立日期（空=用单据日期）
   /// 明细行 id（编辑模式加载原单时保存；行级附件锚点，空=新建未提交行）
@@ -426,6 +428,7 @@ class _SalePageState extends State<SalePage> {
           ..itemId = itemId
           ..priceId = price?['id'] as String?
           ..quantity = qty
+          ..isReturn = qty < 0
           ..salePrice = sp
           ..happenedAt = keepLineDate ? lineDate : ''
           ..rowId = '${it['id'] ?? ''}'
@@ -434,7 +437,7 @@ class _SalePageState extends State<SalePage> {
           ..noteCtrl.text = '${it['note'] ?? ''}'
           ..nameCtrl.text = '${it['item_name'] ?? localName['${it['id'] ?? ''}'] ?? opt?.name ?? ''}'
           ..unitCtrl.text = unit
-          ..qtyCtrl.text = qty.toString()
+          ..qtyCtrl.text = qty.abs().toString()
           ..saleCtrl.text = sp.toString()
           ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? '${(it['cost_price'] as num?)?.toDouble()}' : '');
         _rowSaleId['${it['id'] ?? ''}'] = _saleId;
@@ -514,6 +517,7 @@ class _SalePageState extends State<SalePage> {
           ..itemId = itemId
           ..priceId = price?['id'] as String?
           ..quantity = qty
+          ..isReturn = qty < 0
           ..salePrice = sp
           ..happenedAt = keepLineDate ? lineDate : ''
           ..rowId = rowId
@@ -522,7 +526,7 @@ class _SalePageState extends State<SalePage> {
           ..noteCtrl.text = '${it['note'] ?? ''}'
           ..nameCtrl.text = '${it['item_name'] ?? localName[rowId] ?? opt?.name ?? ''}'
           ..unitCtrl.text = unit
-          ..qtyCtrl.text = qty.toString()
+          ..qtyCtrl.text = qty.abs().toString()
           ..saleCtrl.text = sp.toString()
           ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? '${(it['cost_price'] as num?)?.toDouble()}' : '');
       }
@@ -1084,7 +1088,10 @@ class _SalePageState extends State<SalePage> {
         '${picked.year.toString().padLeft(4, '0')}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}');
   }
 
-  double get _total => _rows.fold(0, (s, r) => s + r.quantity * r.salePrice);
+  /// 正数出货合计（退货不计入——用户要求"总金额去除退货、显示其他"）
+  double get _grossTotal => _rows.fold(0, (s, r) => s + (r.quantity > 0 ? r.quantity * r.salePrice : 0));
+  /// 退货合计（负值）
+  double get _returnTotal => _rows.fold(0, (s, r) => s + (r.quantity < 0 ? r.quantity * r.salePrice : 0));
 
   /// AI 拍照识别：拍照或从相册选图 → 后端解析 → 匹配已有商品填行
   // 识别原图：识别成功暂存本地，提交交易成功后才上传为本单附件（避免取消/放弃留孤儿附件）
@@ -1293,10 +1300,11 @@ class _SalePageState extends State<SalePage> {
           row.itemId = match.id;
           row.priceId = pr!['id'] as String?;
           row.quantity = qty;
+          row.isReturn = qty < 0;
           row.salePrice = price > 0 ? price : (pr!['sale_price'] as num).toDouble();
           row.nameCtrl.text = match.name; // 识别命中商品库：名称也回填（否则输入框空白）
           row.unitCtrl.text = '${pr!['unit'] ?? unit}'; // 单位按商品管理（手写识别单位不可信，仅无商品库单位时兜底）
-          row.qtyCtrl.text = qty.toString();
+          row.qtyCtrl.text = qty.abs().toString();
           if (price <= 0) recentNeeded.add(row); // 识别无价：待店铺最近价覆盖
           row.saleCtrl.text = (price > 0 ? price : (pr!['sale_price'] as num).toDouble()).toStringAsFixed(2);
         } else {
@@ -1305,8 +1313,9 @@ class _SalePageState extends State<SalePage> {
           row.nameCtrl.text = name;
           row.unitCtrl.text = unit;
           row.quantity = qty;
+          row.isReturn = qty < 0;
           row.salePrice = price;
-          row.qtyCtrl.text = qty.toString();
+          row.qtyCtrl.text = qty.abs().toString();
           row.saleCtrl.text = price.toStringAsFixed(2);
         }
         filled++;
@@ -1384,12 +1393,26 @@ double _fifoCost(
         't': '${p['happened_at'] ?? ''}|${p['id'] ?? ''}',
       });
     }
+    // 历史退货行（负数量）= 退回库存的批次（按该行成本价），参与后续 FIFO 消耗
+    for (final s in saleRows) {
+      if ('${s['item_id']}' != r.itemId || '${s['unit']}' != unit) continue;
+      final q = (s['quantity'] as num?)?.toDouble() ?? 0;
+      if (q >= 0) continue;
+      if (selfRowIds.contains('${s['id']}')) continue;
+      b.add({
+        'price': (s['cost_price'] as num?)?.toDouble() ?? 0,
+        'remaining': -q,
+        't': '${s['happened_at'] ?? ''}|${s['id'] ?? ''}',
+      });
+    }
     b.sort((a, b2) => '${a['t']}'.compareTo('${b2['t']}'));
     final events = <({double qty, String t})>[];
     for (final s in saleRows) {
       if ('${s['item_id']}' != r.itemId || '${s['unit']}' != unit) continue;
       if (selfRowIds.contains('${s['id']}')) continue; // 本单行尚未写入本地，排除
-      events.add((qty: -((s['quantity'] as num?)?.toDouble() ?? 0), t: '${s['happened_at'] ?? ''}|${s['id'] ?? ''}'));
+      final q = (s['quantity'] as num?)?.toDouble() ?? 0;
+      if (q < 0) continue; // 退货已作为批次加入上方
+      events.add((qty: -q, t: '${s['happened_at'] ?? ''}|${s['id'] ?? ''}'));
     }
     for (final l in lossRows) {
       if ('${l['item_id']}' != r.itemId || '${l['unit']}' != unit) continue;
@@ -1553,20 +1576,21 @@ double _fifoCost(
         toast(context, '「$name」尚未添加到商品库，提交失败');
         return;
       }
-      if (r.quantity <= 0) {
+      if (r.quantity == 0) {
         toast(context, '请填写「${name.isNotEmpty ? name : '商品'}」的数量');
         return;
       }
       if (r.unitCtrl.text.trim().isEmpty) r.unitCtrl.text = '件';
     }
-    final valid = _rows.where((r) => r.itemId != null && r.quantity > 0).toList();
+    final valid = _rows.where((r) => r.itemId != null && r.quantity != 0).toList();
     if (valid.isEmpty) {
       toast(context, '请填写完整的商品明细');
       return;
     }
-    // 库存不足软提醒（不拦截，可强交）
+    // 库存不足软提醒（不拦截，可强交；退货行不加库存，跳过）
     final lowStocks = <String>[];
     for (final r in valid) {
+      if (r.quantity < 0) continue;
       final opt = _items.where((x) => x.id == r.itemId).firstOrNull;
       final price = opt?.prices.where((p) => p['id'] == r.priceId).firstOrNull;
       final stock = ((price?['stock'] as num?)?.toDouble() ?? 0);
@@ -1601,11 +1625,15 @@ double _fifoCost(
       final amount = r.quantity * r.salePrice;
       totalCalc += amount;
       final manualCost = double.tryParse(r.costCtrl.text.trim()) ?? 0;
-      final costPrice = manualCost > 0
-          ? manualCost
-          : (kIsWeb
-              ? (price?['purchase_price'] ?? 0)
-              : _fifoCost(buyRows!, saleRows!, lossRows!, fifoCache, r, selfRowIds, price));
+      final isRet = r.quantity < 0;
+      final costPrice = isRet
+          // 退货：按手动进价/档案进价恢复成本（库存加回），不走 FIFO 消耗
+          ? (manualCost > 0 ? manualCost : (price?['purchase_price'] as num?)?.toDouble() ?? 0)
+          : (manualCost > 0
+              ? manualCost
+              : (kIsWeb
+                  ? (price?['purchase_price'] ?? 0)
+                  : _fifoCost(buyRows!, saleRows!, lossRows!, fifoCache, r, selfRowIds, price)));
       // 折合计数由商品管理 per 统一决定（不再交易页手填）：per>0 → 数量×per；否则不折合
       final autoCount = _autoCount(r);
       // 批量直编：行保留各自原单号（该日可能多单，统一挂新单会把原单行搬走→本地/服务器错乱）
@@ -1790,9 +1818,11 @@ double _fifoCost(
     await Freq.bump(valid.map((r) => r.priceId ?? ''));
     await Freq.bumpClient(_clientId ?? '');
     for (final r in valid) {
-      await Freq.saveLastQty(r.priceId ?? '', r.quantity);
+      await Freq.saveLastQty(r.priceId ?? '', r.quantity.abs()); // 退货不污染"上次数量"（保持正数）
     }
-    toast(context, _editing ? '已保存，正在同步' : '已提交，合计 ¥${fmtMoney(_total)}');
+    toast(context, _editing
+        ? '已保存，正在同步'
+        : '已提交，合计 ¥${fmtMoney(_grossTotal)}${_returnTotal < 0 ? '（退货 -¥${fmtMoney(-_returnTotal)}）' : ''}');
     // 关键事件实时落日志（日志页可即时查看，便于复现）＋通知账本/统计页刷新
     // （选择店铺弹层的笔数/欠款、顶部结余随本地镜像立即更新，不再等重启/同步）
     appLog('sync', '本地保存出货 ${valid.length} 行（${_editing ? '编辑' : '新增'}），已入队待推送${_pendingGroups.isNotEmpty ? '，识别图 ${_pendingGroups.length} 组待上传为行凭证' : ''}', level: 'info');
@@ -1897,11 +1927,12 @@ double _fifoCost(
             ..itemId = itemId
             ..priceId = price?['id'] as String?
             ..quantity = qty
+            ..isReturn = qty < 0
             ..salePrice = sp
             ..happenedAt = '${it['happened_at'] ?? ''}'
             ..nameCtrl.text = '${it['item_name'] ?? opt?.name ?? ''}'
             ..unitCtrl.text = unit
-            ..qtyCtrl.text = qty.toString()
+            ..qtyCtrl.text = qty.abs().toString()
             ..saleCtrl.text = sp.toStringAsFixed(2)
             ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? '${(it['cost_price'] as num?)?.toDouble()}' : '';
           _rows.add(row);
@@ -1999,8 +2030,11 @@ double _fifoCost(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text('合计', style: TextStyle(fontSize: 12, color: c.textSub)),
-                    Text('¥${fmtMoney(_total)}',
+                    Text('¥${fmtMoney(_grossTotal)}',
                         style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: c.danger)),
+                    if (_returnTotal < 0)
+                      Text('退货 -¥${fmtMoney(-_returnTotal)}',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.warning)),
                   ],
                 ),
               ),
@@ -2241,6 +2275,25 @@ double _fifoCost(
                 ),
               ),
               const SizedBox(width: 4),
+              // 退货开关（仅 App）：数量/金额记为负数、库存加回、欠款减少；
+              // 行日期可单独改（补录前一两天的退货）。Web 端暂不支持（REST 仍校验正数量）
+              if (!kIsWeb) ...[
+                TextButton(
+                  onPressed: () => setState(() {
+                    row.isReturn = !row.isReturn;
+                    row.quantity = -row.quantity;
+                  }),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: row.isReturn ? c.danger : c.textSub,
+                    backgroundColor: row.isReturn ? c.danger.withOpacity(0.10) : null,
+                  ),
+                  child: Text(row.isReturn ? '退货' : '退',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                ),
+                const SizedBox(width: 4),
+              ],
               // 行级附件：该条商品独立凭证（仅编辑已有明细行；新建未提交行无行 id）
               if (row.rowId.isNotEmpty) ...[
                 const SizedBox(width: 4),
@@ -2383,7 +2436,10 @@ double _fifoCost(
                   controller: row.qtyCtrl,
                   style: txtStyle,
                   decoration: _fieldDec(label: '数量'),
-                  onChanged: (v) => setState(() => row.quantity = double.tryParse(v) ?? 0),
+                  onChanged: (v) {
+                    final q = double.tryParse(v) ?? 0;
+                    setState(() => row.quantity = row.isReturn ? -q.abs() : q.abs());
+                  },
                 ),
               ),
               const SizedBox(width: 10),

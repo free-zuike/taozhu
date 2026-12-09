@@ -236,33 +236,47 @@ async function applySaleUpsert(db: D1Database, id: string, p: Record<string, any
   const batch: D1PreparedStatement[] = [];
   const relAll: D1PreparedStatement[] = [];
   for (const o of old.results) {
+    if (Number(o.quantity) < 0) continue; // 退货行没有批次占用
     relAll.push(...(await releaseSaleUsesStatements(db, o.id)));
   }
   // 释放批次先落库：下面 FIFO 消耗的 SELECT 才能看到恢复后的 remaining
   if (relAll.length > 0) await db.batch(relAll);
   batch.push(...old.results.map((it) => stockDeltaFor(db, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1)));
+  // 旧退货行的恢复批次随重建删除（否则编辑/恢复后同一行残留两份批次）
+  for (const o of old.results) {
+    if (Number(o.quantity) < 0) batch.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(o.id));
+  }
   batch.push(db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id));
   for (const it of ((p.items as Record<string, any>[]) ?? [])) {
     const qty = Number(it.quantity) || 0;
     const itemId = String(it.item_id ?? '').trim();
-    // 行级校验：数量 ≤0 或 item_id 为空（客户端坏行/脏数据）→ 跳过不插入，防 JOIN items 失败产出"无明细/未分类/价0"脏行
-    if (qty <= 0 || itemId === '') continue;
+    // 行级校验：数量为 0 或 item_id 为空（客户端坏行/脏数据）→ 跳过不插入；
+    // 负数量=退货（库存加回、金额为负）
+    if (qty === 0 || itemId === '') continue;
     const amount = Number(it.amount) || qty * (Number(it.sale_price) || 0);
     const clientId = String(it.client_id ?? p.client_id ?? '');
     const countQty = Number(it.count_qty);
-    const effCount = Number.isFinite(countQty) && countQty > 0 ? countQty : qty;
+    const effCount = Number.isFinite(countQty) && countQty !== 0 ? countQty : qty;
     const saleItemId = it.id ?? randomId();
-    // FIFO 批次消耗（无论成本如何都消耗，保证批次与库存一致）；不足部分按档案进价兜底
-    const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(db, itemId, it.unit ?? '', qty, saleItemId);
-    // 成本：客户端标了手动进价（老板显式填）→ 用它；否则按批次先进先出重算（对齐 Web 直连口径）
     const manual = it.cost_manual === true && Number(it.cost_price) > 0;
     const archivePrice = (await db.prepare(
       'SELECT purchase_price FROM item_prices WHERE item_id = ? AND unit = ? AND active = 1 ORDER BY created_at DESC LIMIT 1',
     ).bind(itemId, it.unit ?? '').first<{ purchase_price: number }>())?.purchase_price ?? 0;
-    const costPrice = manual
-      ? Number(it.cost_price)
-      : (fifo.leftover > 0 ? (fifo.cost + fifo.leftover * archivePrice) / qty : fifo.cost / qty);
-    batch.push(...fifoStmts);
+    let costPrice: number;
+    if (qty < 0) {
+      // 退货：不消耗批次；按退货成本恢复一个批次（手动进价优先，否则档案进价）
+      costPrice = manual ? Number(it.cost_price) : (Number(it.cost_price) > 0 ? Number(it.cost_price) : archivePrice);
+      batch.push(db.prepare(
+        'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).bind(saleItemId, itemId, it.unit ?? '', costPrice, -qty, it.happened_at || p.happened_at || ''));
+    } else {
+      // FIFO 批次消耗（无论成本如何都消耗，保证批次与库存一致）；不足部分按档案进价兜底
+      const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(db, itemId, it.unit ?? '', qty, saleItemId);
+      costPrice = manual
+        ? Number(it.cost_price)
+        : (fifo.leftover > 0 ? (fifo.cost + fifo.leftover * archivePrice) / qty : fifo.cost / qty);
+      batch.push(...fifoStmts);
+    }
     batch.push(db.prepare(
       'INSERT INTO sale_items (id, sale_id, client_id, item_id, unit, quantity, count_qty, sale_price, cost_price, amount, happened_at, note, sort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).bind(saleItemId, id, clientId, itemId, it.unit ?? '', qty, effCount === qty ? null : effCount,
@@ -601,13 +615,15 @@ export async function applyChange(
              FROM sale_items si LEFT JOIN items i ON i.id = si.item_id WHERE si.id = ?`,
           ).bind(id).first<{ sale_id: string; item_id: string; unit: string; quantity: number; count_qty: number | null; count_unit?: string | null }>();
           if (row) {
-            await db.batch([
-              // FIFO：先释放该行的批次占用（remaining 恢复），再删行——否则 sale_uses 残留，
-              // 后续成本/库存批次永远少一块（REST 删除路径同口径）
-              ...(await releaseSaleUsesStatements(db, id)),
-              stockDeltaFor(db, { item_id: row.item_id, unit: row.unit, quantity: row.quantity, count_qty: row.count_qty, count_unit: row.count_unit }, 1),
-              db.prepare('DELETE FROM sale_items WHERE id = ?').bind(id),
-            ]);
+            const isReturn = Number(row.quantity) < 0;
+            const stmts: D1PreparedStatement[] = [];
+            // 退货行没有批次占用（反而建了恢复批）：跳过 release，删行同时删该退货批次；
+            // stockDeltaFor(...,1) 对负数量 → 负增量（撤销退货加回的库存）
+            if (!isReturn) stmts.push(...(await releaseSaleUsesStatements(db, id)));
+            stmts.push(stockDeltaFor(db, { item_id: row.item_id, unit: row.unit, quantity: row.quantity, count_qty: row.count_qty, count_unit: row.count_unit }, 1));
+            stmts.push(db.prepare('DELETE FROM sale_items WHERE id = ?').bind(id));
+            if (isReturn) stmts.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+            await db.batch(stmts);
             const remain = await db.prepare('SELECT COUNT(*) AS n FROM sale_items WHERE sale_id = ?').bind(row.sale_id).first<{ n: number }>();
             if ((remain?.n ?? 0) === 0) {
               // 无 head 表（已物理删除）：批内无行即无记录，无需级联删头
@@ -620,11 +636,13 @@ export async function applyChange(
         // upsert：行自包含（店铺从 payload 带出，不再依赖单据头）
         const qty = Number(p.quantity) || 0;
         const itemId = String(p.item_id ?? '').trim();
-        if (qty <= 0 || itemId === '') return { ok: false, error: '出货商品缺数量或商品' };
+        // 负数量=退货（客户退回商品；可补录前几天）：库存加回、欠款减少、金额为负
+        if (qty === 0 || itemId === '') return { ok: false, error: '出货商品缺数量或商品' };
         const saleId = String(p.sale_id ?? '');
         const amount = Number(p.amount) || qty * (Number(p.sale_price) || 0);
         const countQty = Number(p.count_qty);
-        const effCount = Number.isFinite(countQty) && countQty > 0 ? countQty : qty;
+        const effCount = Number.isFinite(countQty) && countQty !== 0 ? countQty : qty;
+        const isReturn = qty < 0;
         // 库存联动：出货扣减（行级 upsert——App 主同步路径；旧行存在=修改，先恢复旧卖出量再按新扣）
         const oldRow = await db.prepare(
           `SELECT si.item_id, si.unit, si.quantity, si.count_qty, i.count_unit
@@ -641,7 +659,27 @@ export async function applyChange(
         } catch (_) {}
         let fifoStmts: D1PreparedStatement[] = [];
         try {
-          fifoStmts = (await consumeFifoStatements(db, itemId, unit, qty, id)).stmts;
+          if (isReturn) {
+            // 退货：不消耗批次；按退货成本恢复一个批次（手动进价优先，否则档案进价）。
+            // 同 id 先删后插：编辑退货行不会残留旧批次。
+            let cost = Number(p.cost_price) || 0;
+            if (!(cost > 0)) {
+              cost = (await db.prepare(
+                'SELECT purchase_price FROM item_prices WHERE item_id = ? AND unit = ? AND active = 1 ORDER BY created_at DESC LIMIT 1',
+              ).bind(itemId, unit).first<{ purchase_price: number }>())?.purchase_price ?? 0;
+            }
+            const happenedAt = String(p.happened_at ?? '') || new Date().toISOString().slice(0, 10);
+            fifoStmts.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+            fifoStmts.push(db.prepare(
+              'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
+            ).bind(id, itemId, unit, cost, -qty, happenedAt));
+          } else {
+            // 退货改回正常出货：先删该行退货批次，再按正常出货消耗批次
+            if (oldRow && Number(oldRow.quantity) < 0) {
+              fifoStmts.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+            }
+            fifoStmts.push(...(await consumeFifoStatements(db, itemId, unit, qty, id)).stmts);
+          }
         } catch (_) {}
         const stock = oldRow
           ? [
@@ -791,9 +829,11 @@ export async function applyChange(
             } catch (_) {}
           }
           const bt: D1PreparedStatement[] = [];
-          // FIFO：释放全部行批次占用（remaining 恢复）——不释放则恢复单据时会二次消耗批次
+          // FIFO：释放全部行批次占用（remaining 恢复）——不释放则恢复单据时会二次消耗批次；
+          // 退货行没有占用，但其恢复批次（batch_id=行 id）随单删除，防幽灵批次
           for (const lr of lineRows.results) {
             bt.push(...(await releaseSaleUsesStatements(db, lr.id)));
+            bt.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(lr.id));
           }
           bt.push(...old.results.map((it) => stockDeltaFor(db, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1)));
           bt.push(db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id));

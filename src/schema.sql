@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
   item_id TEXT NOT NULL,
   client_id TEXT,
   unit TEXT NOT NULL,
-  quantity REAL NOT NULL CHECK (quantity > 0),
+  quantity REAL NOT NULL,
   count_qty REAL,
   sale_price REAL NOT NULL DEFAULT 0,
   cost_price REAL NOT NULL DEFAULT 0,

@@ -127,7 +127,7 @@ const DDL: string[] = [
     item_id TEXT NOT NULL,
     client_id TEXT,
     unit TEXT NOT NULL,
-    quantity REAL NOT NULL CHECK (quantity > 0),
+    quantity REAL NOT NULL,
     count_qty REAL,
     sale_price REAL NOT NULL DEFAULT 0,
     cost_price REAL NOT NULL DEFAULT 0,
@@ -593,6 +593,44 @@ const EXTRA_DDL = [
 async function ensureExtraSchema(db: D1Database): Promise<void> {
   for (const sql of EXTRA_DDL) {
     try { await db.prepare(sql).run(); } catch (_) { /* 单条失败不影响其它补建 */ }
+  }
+  // 退货支持：sale_items.quantity 允许负数（客户退货；可补录前几天的退货）。
+  // SQLite 不能 DROP CHECK → 一次性重建表（幂等：仅当表 DDL 仍带 CHECK 时执行）；
+  // 旧表索引随 DROP 删除，ensureIndexes 紧随其后会重建。
+  try {
+    const si = await db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='sale_items'",
+    ).first<{ sql: string }>();
+    if (si?.sql && /CHECK\s*\(\s*quantity\s*>\s*0\s*\)/i.test(si.sql)) {
+      const colRows = await db.prepare('PRAGMA table_info(sale_items)').all<{ name: string }>();
+      const cols = colRows.results.map((c) => `"${c.name}"`).join(', ');
+      await db.batch([
+        db.prepare('ALTER TABLE sale_items RENAME TO sale_items_check_legacy'),
+        db.prepare(`CREATE TABLE sale_items (
+          id TEXT PRIMARY KEY,
+          sale_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          client_id TEXT,
+          unit TEXT NOT NULL,
+          quantity REAL NOT NULL,
+          count_qty REAL,
+          sale_price REAL NOT NULL DEFAULT 0,
+          cost_price REAL NOT NULL DEFAULT 0,
+          amount REAL NOT NULL DEFAULT 0,
+          happened_at TEXT,
+          note TEXT DEFAULT '',
+          created_by TEXT,
+          sync_key TEXT,
+          sort INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        )`),
+        db.prepare(`INSERT INTO sale_items (${cols}) SELECT ${cols} FROM sale_items_check_legacy`),
+        db.prepare('DROP TABLE sale_items_check_legacy'),
+      ]);
+      console.log('[taozhu] sale_items 已迁移：quantity 允许负数量（退货）');
+    }
+  } catch (e) {
+    console.error('[taozhu] sale_items 退货迁移失败（下次启动重试）:', e);
   }
   // share_links 归属列：老库补列，历史无归属行统一归到最早用户，
   // 之后 DELETE/PATCH 才能严格按 created_by 校验（避免 admin 互删他人分享）。

@@ -21,12 +21,25 @@
       t: '${p['happened_at'] ?? ''}|${p['id'] ?? ''}',
     ));
   }
+  // 历史退货行（负数量）= 退回库存的批次（按该行成本价），参与后续 FIFO 消耗
+  for (final s in saleRows) {
+    if ('${s['item_id'] ?? ''}' != itemId || '${s['unit'] ?? ''}' != unit) continue;
+    final q = (s['quantity'] as num?)?.toDouble() ?? 0;
+    if (q >= 0) continue;
+    batches.add((
+      price: (s['cost_price'] as num?)?.toDouble() ?? 0,
+      remaining: -q,
+      t: '${s['happened_at'] ?? ''}|${s['id'] ?? ''}',
+    ));
+  }
   batches.sort((a, b) => a.t.compareTo(b.t));
   // 已发生的消耗事件：出货 + 报损（盘点调整由 qty 增/减批体现在批次剩余里，另由 stock_adjustments 派生）
   final events = <({double qty, String t})>[];
   for (final s in saleRows) {
     if ('${s['item_id'] ?? ''}' != itemId || '${s['unit'] ?? ''}' != unit) continue;
-    events.add((qty: -((s['quantity'] as num?)?.toDouble() ?? 0), t: '${s['happened_at'] ?? ''}|${s['id'] ?? ''}'));
+    final q = (s['quantity'] as num?)?.toDouble() ?? 0;
+    if (q < 0) continue; // 退货已作为批次加入上方
+    events.add((qty: -q, t: '${s['happened_at'] ?? ''}|${s['id'] ?? ''}'));
   }
   for (final l in lossRows) {
     if ('${l['item_id'] ?? ''}' != itemId || '${l['unit'] ?? ''}' != unit) continue;

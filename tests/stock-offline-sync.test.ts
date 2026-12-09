@@ -220,4 +220,128 @@ describe('库存操作离线推送（sync push）', () => {
     }], 'phone-a', ts(5));
     expect(await remaining(env, itemId)).toBe(7);
   });
+
+  it('退货（REST 整单编辑）：替换明细删除旧退货批次、按新退货重建（不残留幽灵批次）', async () => {
+    const { itemId } = await seedBatch(env, token);
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ id: string; prices: Array<{ id: string }> }>;
+    };
+    const priceId = items.items.find((x) => x.id === itemId)!.prices[0].id;
+    await call(env, 'POST', '/api/v1/clients', token, { name: '整单编辑客户' });
+    const clients = (await (await call(env, 'GET', '/api/v1/clients', token)).json()) as {
+      clients: Array<{ id: string; name: string }>;
+    };
+    const clientId = clients.clients.find((c) => c.name === '整单编辑客户')!.id;
+    const created = await call(env, 'POST', '/api/v1/sales', token, {
+      client_id: clientId, happened_at: '2026-09-02',
+      items: [{ price_id: priceId, quantity: -3, sale_price: 3 }],
+    });
+    const order = (await created.json()) as { id: string };
+    expect(await remaining(env, itemId)).toBe(13);
+
+    // 整单替换为退货 -2：旧 -3 批次删除后按 -2 重建 → 库存 10+2=12，只有 1 个退货批
+    const patched = await call(env, 'PATCH', `/api/v1/sales/${order.id}`, token, {
+      items: [{ price_id: priceId, quantity: -2, sale_price: 3 }],
+    });
+    expect(patched.status).toBe(200);
+    expect(await remaining(env, itemId)).toBe(12);
+    const retBatches = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM stock_batches WHERE item_id = ?',
+    ).bind(itemId).first<{ n: number }>();
+    // 进货批 1 个 + 退货批 1 个 = 2（旧退货批已删除，未残留）
+    expect(retBatches?.n ?? 0).toBe(2);
+
+    // 整单删除：退货批随单删除、库存回 10
+    expect((await call(env, 'DELETE', `/api/v1/sales/${order.id}`, token)).status).toBe(204);
+    expect(await remaining(env, itemId)).toBe(10);
+    const batches = await env.DB.prepare('SELECT COUNT(*) AS n FROM stock_batches WHERE item_id = ?')
+      .bind(itemId).first<{ n: number }>();
+    expect(batches?.n ?? 0).toBe(1); // 只剩进货批
+  });
+
+  it('退货（REST）：负数量出货建退货批次/库存加回；行级改回正数、整单删除均撤销干净', async () => {
+    const { itemId } = await seedBatch(env, token); // 进货 10 斤 @2
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ id: string; prices: Array<{ id: string; unit: string }> }>;
+    };
+    const priceId = items.items.find((x) => x.id === itemId)!.prices[0].id;
+    await call(env, 'POST', '/api/v1/clients', token, { name: '退货客户' });
+    const clients = (await (await call(env, 'GET', '/api/v1/clients', token)).json()) as {
+      clients: Array<{ id: string; name: string }>;
+    };
+    const clientId = clients.clients.find((c) => c.name === '退货客户')!.id;
+
+    // 退货 -3：库存 10 → 13；退货批 3 @2；金额 -9
+    const created = await call(env, 'POST', '/api/v1/sales', token, {
+      client_id: clientId, happened_at: '2026-09-02',
+      items: [{ price_id: priceId, quantity: -3, sale_price: 3 }],
+    });
+    expect(created.status).toBe(201);
+    const order = (await created.json()) as { id: string; total: number };
+    expect(order.total).toBe(-9);
+    expect(await remaining(env, itemId)).toBe(13);
+    const row = await env.DB.prepare('SELECT id, quantity, amount FROM sale_items WHERE sale_id = ?')
+      .bind(order.id).first<{ id: string; quantity: number; amount: number }>();
+    expect(row?.quantity).toBe(-3);
+    expect(row?.amount).toBe(-9);
+    let batch = await env.DB.prepare('SELECT remaining, price FROM stock_batches WHERE batch_id = ?')
+      .bind(row!.id).first<{ remaining: number; price: number }>();
+    expect(batch?.remaining).toBe(3);
+    expect(batch?.price).toBe(2);
+
+    // 行级改回正常出货 +2：撤销退货加回（13→10）再扣 2 → 8；退货批删除、产生批次占用
+    const patched = await call(env, 'PATCH', `/api/v1/sales/items/${row!.id}`, token, { quantity: 2, sale_price: 3 });
+    expect(patched.status).toBe(200);
+    expect(await remaining(env, itemId)).toBe(8);
+    batch = await env.DB.prepare('SELECT remaining FROM stock_batches WHERE batch_id = ?')
+      .bind(row!.id).first<{ remaining: number }>();
+    expect(batch).toBeFalsy();
+    const uses = await env.DB.prepare('SELECT SUM(qty) AS n FROM sale_batch_uses WHERE sale_item_id = ?')
+      .bind(row!.id).first<{ n: number }>();
+    expect(uses?.n).toBe(2);
+
+    // 整单删除：出货 2 加回 → 10，批次占用释放
+    const del = await call(env, 'DELETE', `/api/v1/sales/${order.id}`, token);
+    expect(del.status).toBe(204);
+    expect(await remaining(env, itemId)).toBe(10);
+    const gone = await env.DB.prepare('SELECT COUNT(*) AS n FROM sale_items WHERE sale_id = ?')
+      .bind(order.id).first<{ n: number }>();
+    expect(gone?.n ?? 0).toBe(0);
+  });
+
+  it('退货：负数量出货行 → 建退货批次/库存加回/金额为负；删除退货撤销', async () => {
+    const { itemId, unit } = await seedBatch(env, token); // 进货 10 斤 @2
+    const ts = (s: number) => new Date(Date.now() + s * 1000).toISOString();
+    const ret = {
+      id: 'si-ret-1', sale_id: 's-ret-1', client_id: '', item_id: itemId, unit,
+      quantity: -3, sale_price: 3, cost_price: 2, amount: -9, happened_at: '2026-09-02',
+    };
+    // 1) 退货推送：库存 10 + 3 = 13；退货批次 3 @2；行金额 -9
+    let res = await push(env, token, [{
+      entity_type: 'sale_item', entity_sync_id: 'si-ret-1', action: 'upsert', payload: ret,
+    }], 'phone-a', ts(1));
+    expect(((await res.json()) as { accepted: number }).accepted).toBe(1);
+    expect(await remaining(env, itemId)).toBe(13);
+    const row = await env.DB.prepare('SELECT quantity, amount FROM sale_items WHERE id = ?')
+      .bind('si-ret-1').first<{ quantity: number; amount: number }>();
+    expect(row?.quantity).toBe(-3);
+    expect(row?.amount).toBe(-9);
+    const batch = await env.DB.prepare('SELECT remaining, price FROM stock_batches WHERE batch_id = ?')
+      .bind('si-ret-1').first<{ remaining: number; price: number }>();
+    expect(batch?.remaining).toBe(3);
+    expect(batch?.price).toBe(2);
+
+    // 2) 删除退货行：批次删除、库存回 10
+    res = await push(env, token, [{
+      entity_type: 'sale_item', entity_sync_id: 'si-ret-1', action: 'delete', payload: {},
+    }], 'phone-a', ts(2));
+    expect(((await res.json()) as { accepted: number }).accepted).toBe(1);
+    expect(await remaining(env, itemId)).toBe(10);
+    const gone = await env.DB.prepare('SELECT COUNT(*) AS n FROM sale_items WHERE id = ?')
+      .bind('si-ret-1').first<{ n: number }>();
+    expect(gone?.n ?? 0).toBe(0);
+    const batchGone = await env.DB.prepare('SELECT COUNT(*) AS n FROM stock_batches WHERE batch_id = ?')
+      .bind('si-ret-1').first<{ n: number }>();
+    expect(batchGone?.n ?? 0).toBe(0);
+  });
 });

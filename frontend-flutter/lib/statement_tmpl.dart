@@ -267,6 +267,33 @@ String _numU(double v, String unit) {
   return ((v * 100).round() / 100).toStringAsFixed(2);
 }
 
+/// 出货/退货拆分：正数行=出货合计，负数量行=退货（amount<0）；与页面显示口径一致。
+({double gross, double returns}) _saleTotalSplit(TemplateData d) {
+  var gross = 0.0;
+  var returns = 0.0;
+  for (final s in d.sales) {
+    final items = ((s['items'] as List?) ?? const []).cast<Map<String, dynamic>>();
+    if (items.isEmpty) {
+      final v = _roundVal(d, _num(s['total']));
+      if (v < 0) {
+        returns += v;
+      } else {
+        gross += v;
+      }
+      continue;
+    }
+    for (final it in items) {
+      final v = _roundVal(d, _num(it['amount']));
+      if (v < 0) {
+        returns += v;
+      } else {
+        gross += v;
+      }
+    }
+  }
+  return (gross: gross, returns: returns);
+}
+
 /// 单文本变量替换（{店铺}{账期}{日期}{出货合计}{收款合计}{期末欠款}{出货笔数}{月合计} + {N日}/{N日销售额}）
 /// 函数式变量（自动计算）：出货合计/收款合计/期末欠款/月合计/出货笔数；每日销售额 {1日}…{31日} 与可读别名 {1日销售额}…
 String _replaceVars(String text, TemplateData d) {
@@ -276,10 +303,10 @@ String _replaceVars(String text, TemplateData d) {
   // 账单月份 = 数据区间 from 的月份（用户"店铺 x月份账单"标题跟随所选账期的年月，非当前自然月）
   final fromY = int.tryParse(d.from.length >= 4 ? d.from.substring(0, 4) : '') ?? now.year;
   final fromM = int.tryParse(d.from.length >= 7 ? d.from.substring(5, 7) : '') ?? now.month;
-  double saleTotal = 0;
-  for (final s in d.sales) {
-    saleTotal += _roundVal(d, _num(s['total']));
-  }
+  // 出货合计只算正数（退货行 amount<0 单独计）；欠款仍按净额（正+负）
+  final saleSplit = _saleTotalSplit(d);
+  final saleTotal = saleSplit.gross;
+  final returnTotal = saleSplit.returns;
   final daily = _dailyOf(d);
   final payTotal = d.payments.fold<double>(0, (a, p) => a + _roundVal(d, _num(p['amount']) + _num(p['waived'])));
   // 旬段小计（用户"1-10 的总金额、11-20 的总金额"）：{1-10日合计}{11-20日合计}{21日以后合计}
@@ -296,6 +323,7 @@ String _replaceVars(String text, TemplateData d) {
       .replaceAll('{日}', '${now.day}')
       .replaceAll('{日期}', today)
       .replaceAll('{出货合计}', _fmtMoneyU(saleTotal, d.displayUnit))
+      .replaceAll('{退货合计}', _fmtMoneyU(returnTotal, d.displayUnit))
       .replaceAll('{收款合计}', _fmtMoneyU(payTotal, d.displayUnit))
       .replaceAll('{期末欠款}', d.debtUnit == 'yuan' ? '${d.debtEnd.round()}' : (d.debtUnit == 'jiao' ? d.debtEnd.toStringAsFixed(1) : _fmtMoney(d.debtEnd)))
       .replaceAll('{出货笔数}', '${d.sales.length}')
@@ -699,10 +727,9 @@ List<List<GridCell>> _renderComps(XlsCfg cfg, TemplateData d) {
   final now = DateTime.now();
   final today = '${now.year}年${now.month}月${now.day}日';
   final rows = <List<GridCell>>[];
-  double saleTotal = 0;
-  for (final s in d.sales) {
-    saleTotal += _roundVal(d, _num(s['total']));
-  }
+  final saleSplit = _saleTotalSplit(d);
+  final saleTotal = saleSplit.gross;
+  final returnTotal = saleSplit.returns;
   final payTotal = d.payments.fold<double>(0, (a, p) => a + _roundVal(d, _num(p['amount']) + _num(p['waived'])));
   final daily = _dailyOf(d);
   for (final c in cfg.comps) {
@@ -718,6 +745,8 @@ List<List<GridCell>> _renderComps(XlsCfg cfg, TemplateData d) {
       case 'stats':
         rows.add([
           GridCell('出货合计\n${_fmtMoneyU(saleTotal, d.displayUnit)}', 'center'),
+          if (returnTotal < 0)
+            GridCell('退货合计\n${_fmtMoneyU(returnTotal, d.displayUnit)}', 'center'),
           GridCell('收款合计\n${_fmtMoneyU(payTotal, d.displayUnit)}', 'center'),
           GridCell('期末欠款\n${_fmtMoneyU(d.debtEnd, d.displayUnit)}', 'center'),
         ]);

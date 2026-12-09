@@ -54,9 +54,10 @@ export function stockDeltaFor(
   const cu = o.count_unit?.trim() || '';
   const per = Number(o.per ?? 0);
   const cq = Number(o.count_qty ?? 0);
-  const effCount = cq > 0 ? cq : (per > 0 ? Math.round(o.quantity * per * 100) / 100 : 0);
+  // cq 允许负数（退货行折合数量为负）；0=未折合
+  const effCount = cq !== 0 ? cq : (per > 0 ? Math.round(o.quantity * per * 100) / 100 : 0);
   // 折合且折合单位≠行单位 → 按计数单位累计折合数；否则原单位原数量
-  if (cu && cu !== o.unit && effCount > 0 && effCount !== o.quantity) {
+  if (cu && cu !== o.unit && effCount !== 0 && effCount !== o.quantity) {
     return stockDelta(db, o.item_id, cu, sign * effCount);
   }
   return stockDelta(db, o.item_id, o.unit, sign * o.quantity);

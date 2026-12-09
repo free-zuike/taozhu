@@ -290,7 +290,8 @@ salesRouter.patch('/items/:id', async (c) => {
   if (!row) return c.json({ error: '明细行不存在' }, 404);
 
   const qty = body?.quantity !== undefined ? Number(body.quantity) : row.quantity;
-  if (!Number.isFinite(qty) || qty <= 0) return c.json({ error: '数量必须大于 0' }, 400);
+  // 负数量=退货（库存加回、金额为负）；0 为无效行
+  if (!Number.isFinite(qty) || qty === 0) return c.json({ error: '数量不能为 0' }, 400);
   const unit = body?.unit?.trim() || row.unit;
   const countQty = body?.count_qty !== undefined ? Number(body.count_qty) : Number(row.count_qty ?? 0);
   const sp = body?.sale_price !== undefined ? Number(body.sale_price) : row.sale_price;
@@ -313,25 +314,42 @@ salesRouter.patch('/items/:id', async (c) => {
   // 存储浮点原值（对齐参考项目 REAL：入库不取整；舍入配置只在统计/欠款/展示层换算）
   const amount = qty * salePrice;
   // FIFO 批次：先释放旧占用（落库后 SELECT 才能看到恢复后的 remaining），再按新数量/单位重新消耗
-  const relStmts = await releaseSaleUsesStatements(c.env.DB, id);
-  await c.env.DB.batch(relStmts);
+  const oldIsReturn = Number(row.quantity) < 0;
+  if (!oldIsReturn) {
+    const relStmts = await releaseSaleUsesStatements(c.env.DB, id);
+    await c.env.DB.batch(relStmts);
+  }
   const archivePrice = (await c.env.DB.prepare(
     'SELECT purchase_price FROM item_prices WHERE item_id = ? AND unit = ? AND active = 1 ORDER BY created_at DESC LIMIT 1',
   ).bind(row.item_id, unit).first<{ purchase_price: number }>())?.purchase_price ?? 0;
-  const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(c.env.DB, row.item_id, unit, qty, id);
-  if (!costGiven) {
-    // 未显式改进价：按当前批次先进先出重算成本（改数量/单位后成本自动跟随批次）
-    costPrice = fifo.leftover > 0
-      ? (fifo.cost + fifo.leftover * archivePrice) / qty
-      : (fifo.cost > 0 ? fifo.cost / qty : row.cost_price);
+  const fifoStmts: D1PreparedStatement[] = [];
+  if (qty < 0) {
+    // 退货：不消耗批次；按退货成本恢复一个批次（显式进价优先，否则原行成本/档案进价）
+    const cost = costGiven && costPrice > 0 ? costPrice : (Number(row.cost_price) > 0 ? Number(row.cost_price) : archivePrice);
+    costPrice = cost;
+    fifoStmts.push(c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+    fifoStmts.push(c.env.DB.prepare(
+      'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).bind(id, row.item_id, unit, cost, -qty, happenedAt || row.happened_at || ''));
+  } else {
+    // 退货改回正常出货：先删该行退货批次，再按正常出货消耗批次
+    if (oldIsReturn) fifoStmts.push(c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+    const { result: fifo, stmts } = await consumeFifoStatements(c.env.DB, row.item_id, unit, qty, id);
+    fifoStmts.push(...stmts);
+    if (!costGiven) {
+      // 未显式改进价：按当前批次先进先出重算成本（改数量/单位后成本自动跟随批次）
+      costPrice = fifo.leftover > 0
+        ? (fifo.cost + fifo.leftover * archivePrice) / qty
+        : (fifo.cost > 0 ? fifo.cost / qty : row.cost_price);
+    }
   }
   const batch: D1PreparedStatement[] = [
     ...fifoStmts,
-    stockDeltaFor(c.env.DB, { item_id: row.item_id, unit: row.unit, quantity: row.quantity, count_qty: row.count_qty, count_unit: row.count_unit }, 1),  // 出货扣减恢复（旧值）
-    stockDeltaFor(c.env.DB, { item_id: row.item_id, unit, quantity: qty, count_qty: countQty > 0 ? countQty : null, count_unit: row.count_unit }, -1), // 按新值扣减
+    stockDeltaFor(c.env.DB, { item_id: row.item_id, unit: row.unit, quantity: row.quantity, count_qty: row.count_qty, count_unit: row.count_unit }, 1),  // 出货扣减恢复（旧值；退货则为撤销加回）
+    stockDeltaFor(c.env.DB, { item_id: row.item_id, unit, quantity: qty, count_qty: countQty !== 0 ? countQty : null, count_unit: row.count_unit }, -1), // 按新值扣减（退货则为加回）
     c.env.DB.prepare(
       'UPDATE sale_items SET quantity = ?, unit = ?, count_qty = ?, sale_price = ?, cost_price = ?, amount = ?, happened_at = ?, note = ? WHERE id = ?',
-    ).bind(qty, unit, countQty > 0 ? countQty : null, salePrice, costPrice, amount, happenedAt || null, note, id),
+    ).bind(qty, unit, countQty !== 0 ? countQty : null, salePrice, costPrice, amount, happenedAt || null, note, id),
   ];
   await c.env.DB.batch(batch);
   // 无头表：组装时 happened_at=明细行最大日期，无需再同步 head
@@ -339,9 +357,9 @@ salesRouter.patch('/items/:id', async (c) => {
   await recordChange(c.env.DB, { entity_type: 'sale', entity_sync_id: saleId, payload: await buildPayload(c.env.DB, 'sale', saleId), updated_by_username: c.get('user').username });
   await recordAudit(c.env.DB, {
     username: c.get('user').username, action: 'update', entity_type: 'sale_item', entity_id: id,
-    detail: `修改出货商品行：${happenedAt ? `日期 ${happenedAt}` : ''} 数量 ${qty}${unit}${countQty > 0 ? ` ${countQty}${row.count_unit ?? '计'}` : ''}${body?.sale_price !== undefined ? ` 售价 ${salePrice}` : ''}${costGiven ? ` 进价 ${costPrice}` : ''}`,
+    detail: `修改出货商品行：${happenedAt ? `日期 ${happenedAt}` : ''} 数量 ${qty}${unit}${countQty !== 0 ? ` ${countQty}${row.count_unit ?? '计'}` : ''}${body?.sale_price !== undefined ? ` 售价 ${salePrice}` : ''}${costGiven ? ` 进价 ${costPrice}` : ''}`,
   });
-  return c.json({ id, sale_id: saleId, item_id: row.item_id, unit, quantity: qty, count_qty: countQty > 0 ? countQty : null, sale_price: salePrice, cost_price: costPrice, amount, happened_at: happenedAt || null });
+  return c.json({ id, sale_id: saleId, item_id: row.item_id, unit, quantity: qty, count_qty: countQty !== 0 ? countQty : null, sale_price: salePrice, cost_price: costPrice, amount, happened_at: happenedAt || null });
 });
 
 // PATCH /sales/:id — 编辑出货记录（改店铺/日期/备注；传 items 则整体替换明细，原子事务）
@@ -383,6 +401,10 @@ salesRouter.patch('/:id', adminOnly(), async (c) => {
     for (const it of oldItems.results) {
       batch.push(stockDeltaFor(c.env.DB, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1));
     }
+    // 退货行没有批次占用，反而建了恢复批次：重建前删除，否则编辑后残留幽灵批次
+    batch.push(c.env.DB.prepare(
+      'DELETE FROM stock_batches WHERE batch_id IN (SELECT id FROM sale_items WHERE sale_id = ? AND quantity < 0)',
+    ).bind(id));
     // 记录旧行 id：重建换 id 的行其 sale_item 附件引用会残留（服务器多计），重建后清理
     const oldLineIds = (await c.env.DB.prepare('SELECT id FROM sale_items WHERE sale_id = ?').bind(id)
       .all<{ id: string }>()).results.map((r) => r.id);
@@ -399,7 +421,8 @@ salesRouter.patch('/:id', adminOnly(), async (c) => {
     for (const item of items) {
       const price = priceMap.get(item.price_id);
       const qty = Number(item.quantity);
-      if (!Number.isFinite(qty) || qty <= 0) return c.json({ error: '数量必须大于 0' }, 400);
+      // 负数量=退货（库存加回、金额为负）；0 为无效行
+      if (!Number.isFinite(qty) || qty === 0) return c.json({ error: '数量不能为 0' }, 400);
       const salePrice = Number(item.sale_price);
       if (price && price.active) {
         const effectiveSale = Number.isFinite(salePrice) && salePrice > 0 ? salePrice : price.sale_price;
@@ -431,18 +454,28 @@ salesRouter.patch('/:id', adminOnly(), async (c) => {
         // 折合计数数量：记单时显式填 > 价格行规格 per > 缺省 quantity（按原单位）
         const countQty = Number(item.count_qty);
         const per = Number(price.per ?? 0);
-        const effCount = Number.isFinite(countQty) && countQty > 0 ? countQty : (per > 0 ? Math.round(qty * per * 100) / 100 : qty);
+        const effCount = Number.isFinite(countQty) && countQty !== 0 ? countQty : (per > 0 ? Math.round(qty * per * 100) / 100 : qty);
         const newId = item.id ?? randomId();
         newLineIds.push(newId);
-        // FIFO 批次消耗（无论成本是否手动指定都消耗批次，保证批次与库存一致）；不足部分按档案进价兜底
-        const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(
-            c.env.DB, price.item_id, price.unit, qty, newId);
-        // 出货成本（进价快照）：老板显式传手动进价 >0 优先；否则 = 批次先进先出加权成本
+        // 出货成本（进价快照）：老板显式传手动进价 >0 优先
         const manualCost = item.cost_price !== undefined && Number(item.cost_price) > 0 ? Number(item.cost_price) : null;
-        const costPrice = c.get('user').role === 'admin' && manualCost !== null
-          ? manualCost
-          : (fifo.leftover > 0 ? (fifo.cost + fifo.leftover * price.purchase_price) / qty : fifo.cost / qty);
-        batch.push(...fifoStmts);
+        let costPrice: number;
+        if (qty < 0) {
+          // 退货：不消耗批次；按退货成本恢复一个批次（手动进价优先，否则档案进价）
+          costPrice = c.get('user').role === 'admin' && manualCost !== null ? manualCost : price.purchase_price;
+          batch.push(c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(newId));
+          batch.push(c.env.DB.prepare(
+            'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
+          ).bind(newId, price.item_id, price.unit, costPrice, -qty, item.happened_at?.trim() || happenedAt));
+        } else {
+          // FIFO 批次消耗（无论成本是否手动指定都消耗批次，保证批次与库存一致）；不足部分按档案进价兜底
+          const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(
+              c.env.DB, price.item_id, price.unit, qty, newId);
+          costPrice = c.get('user').role === 'admin' && manualCost !== null
+            ? manualCost
+            : (fifo.leftover > 0 ? (fifo.cost + fifo.leftover * price.purchase_price) / qty : fifo.cost / qty);
+          batch.push(...fifoStmts);
+        }
         batch.push(
           c.env.DB.prepare(
             'INSERT INTO sale_items (id, sale_id, client_id, item_id, unit, quantity, count_qty, sale_price, cost_price, amount, happened_at, note, created_by, sort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -507,7 +540,8 @@ salesRouter.delete('/items/:id', async (c) => {
     : null;
   const batch: D1PreparedStatement[] = [
     ...(await releaseSaleUsesStatements(c.env.DB, id)), // FIFO：释放该行批次占用（remaining 恢复）
-    stockDeltaFor(c.env.DB, { item_id: row.item_id, unit: row.unit, quantity: row.quantity, count_qty: row.count_qty, count_unit: row.count_unit }, 1), // 出货扣减恢复
+    stockDeltaFor(c.env.DB, { item_id: row.item_id, unit: row.unit, quantity: row.quantity, count_qty: row.count_qty, count_unit: row.count_unit }, 1), // 出货扣减恢复（退货则撤销加回）
+    c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id), // 退货行的恢复批次随行删除（正常行无此批，no-op）
     c.env.DB.prepare('DELETE FROM sale_items WHERE id = ?').bind(id),
   ];
   await c.env.DB.batch(batch);
@@ -659,12 +693,13 @@ salesRouter.delete('/:id', adminOnly(), async (c) => {
     }
   }
   const batch: D1PreparedStatement[] = [];
-  // FIFO：释放全部行批次占用（remaining 恢复）
+  // FIFO：释放全部行批次占用（remaining 恢复）；退货行没有占用，但其恢复批次随行删除
   for (const lr of lineRows.results) {
     batch.push(...(await releaseSaleUsesStatements(c.env.DB, lr.id)));
+    batch.push(c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(lr.id));
   }
   batch.push(...oldItems.results
-    .map((it) => stockDeltaFor(c.env.DB, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1))); // 出货扣的加回
+    .map((it) => stockDeltaFor(c.env.DB, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1))); // 出货扣的加回（退货则撤销加回）
   batch.push(c.env.DB.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id));
   await c.env.DB.batch(batch);
   await recordChange(c.env.DB, { entity_type: 'sale', entity_sync_id: id, action: 'delete', payload: {}, updated_by_username: c.get('user').username });

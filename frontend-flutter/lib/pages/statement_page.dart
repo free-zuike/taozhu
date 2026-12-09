@@ -277,13 +277,19 @@ class _StatementPageState extends State<StatementPage> {
     }
   }
 
-  double get _saleTotal => saleTotalOf(
+  ({double gross, double returns, double net}) get _saleTotals => saleTotalsOf(
         _sales,
         _fromCtrl.text.trim(),
         _toCtrl.text.trim(),
         perRound: _roundTotals,
         round: Money.round,
       );
+
+  /// 出货合计（只算正数；退货单独显示，用户"总金额去除退货"）
+  double get _saleTotal => _saleTotals.gross;
+
+  /// 退货合计（负值；0=无退货）
+  double get _returnTotal => _saleTotals.returns;
 
   double get _payTotal => payTotalOf(_payments, 'amount', perRound: _roundTotals, round: Money.round);
   double get _waivedTotal => payTotalOf(_payments, 'waived', perRound: _roundTotals, round: Money.round);
@@ -302,6 +308,9 @@ class _StatementPageState extends State<StatementPage> {
     buf.writeln('客户：${clientName ?? '全部店铺'}');
     buf.writeln('周期：$from 至 $to');
     buf.writeln('出货合计：¥${_saleTotal.toStringAsFixed(2)}（${_sales.length} 笔）');
+    if (_returnTotal < 0) {
+      buf.writeln('退货合计：-¥${(-_returnTotal).toStringAsFixed(2)}');
+    }
     buf.writeln('收款合计：¥${_payTotal.toStringAsFixed(2)}（${_payments.length} 笔）');
     buf.writeln('期末欠款：¥${fmtByUnit(_debtEnd, _stmtUnit)}');
     buf.writeln('—— 出货明细 ——');
@@ -1507,6 +1516,7 @@ class _StatementPageState extends State<StatementPage> {
       if (cfg.headClient) '客户：$clientName',
       if (cfg.headPeriod) '账期：${_fromCtrl.text.trim()} 至 ${_toCtrl.text.trim()}',
       if (cfg.headSaleTotal) '出货合计：¥${_saleTotal.toStringAsFixed(2)}（${_sales.length} 笔）',
+      if (cfg.headSaleTotal && _returnTotal < 0) '退货合计：-¥${(-_returnTotal).toStringAsFixed(2)}',
       if (cfg.headPayTotal) '收款合计：¥${_payTotal.toStringAsFixed(2)}（${_payments.length} 笔）',
       if (cfg.headDebt) '期末欠款：¥${fmtByUnit(_debtEnd, _stmtUnit)}',
     ];
@@ -1645,6 +1655,7 @@ class _StatementPageState extends State<StatementPage> {
         .replaceAll('{账期}', '${_fromCtrl.text.trim()} 至 ${_toCtrl.text.trim()}')
         .replaceAll('{日期}', today)
         .replaceAll('{出货合计}', '¥${_saleTotal.toStringAsFixed(2)}')
+        .replaceAll('{退货合计}', _returnTotal < 0 ? '-¥${(-_returnTotal).toStringAsFixed(2)}' : '¥0.00')
         .replaceAll('{收款合计}', '¥${_payTotal.toStringAsFixed(2)}')
         .replaceAll('{期末欠款}', '¥${fmtByUnit(_debtEnd, _stmtUnit)}')
         .replaceAll('{出货笔数}', '${_sales.length}');

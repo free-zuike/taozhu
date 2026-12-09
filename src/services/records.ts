@@ -180,22 +180,33 @@ export async function createSaleOrder(
     const price = priceMap.get(item.price_id);
     if (!price || !price.active) throw new ApiError(`价格不存在或已停用: ${item.price_id}`, 400);
     const qty = Number(item.quantity);
-    if (!Number.isFinite(qty) || qty <= 0) throw new ApiError('数量必须大于 0', 400);
+    // 负数量=退货（库存加回、金额为负）；0 为无效行
+    if (!Number.isFinite(qty) || qty === 0) throw new ApiError('数量不能为 0', 400);
     const salePrice = Number(item.sale_price);
     const effectiveSale = Number.isFinite(salePrice) && salePrice > 0 ? salePrice : price.sale_price;
     const amount = qty * effectiveSale;
     total += amount;
     const siId = randomId();
     saleItemIds.push(siId);
-    const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(db, price.item_id, price.unit, qty, siId);
     const manualCost = item.cost_price !== undefined && Number(item.cost_price) > 0 ? Number(item.cost_price) : null;
-    const costPrice = user.role === 'admin' && manualCost !== null
-      ? manualCost
-      : (fifo.leftover > 0 ? (fifo.cost + fifo.leftover * price.purchase_price) / qty : fifo.cost / qty);
-    batch.push(...fifoStmts);
+    let costPrice: number;
+    if (qty < 0) {
+      // 退货：不消耗批次；按退货成本恢复一个批次（手动进价优先，否则档案进价）
+      costPrice = user.role === 'admin' && manualCost !== null ? manualCost : price.purchase_price;
+      batch.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(siId));
+      batch.push(db.prepare(
+        'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).bind(siId, price.item_id, price.unit, costPrice, -qty, item.happened_at?.trim() || happenedAt));
+    } else {
+      const { result: fifo, stmts: fifoStmts } = await consumeFifoStatements(db, price.item_id, price.unit, qty, siId);
+      costPrice = user.role === 'admin' && manualCost !== null
+        ? manualCost
+        : (fifo.leftover > 0 ? (fifo.cost + fifo.leftover * price.purchase_price) / qty : fifo.cost / qty);
+      batch.push(...fifoStmts);
+    }
     const countQty = Number((item as { count_qty?: number }).count_qty);
     const per = Number(price.per ?? 0);
-    const effCount = Number.isFinite(countQty) && countQty > 0 ? countQty : (per > 0 ? Math.round(qty * per * 100) / 100 : qty);
+    const effCount = Number.isFinite(countQty) && countQty !== 0 ? countQty : (per > 0 ? Math.round(qty * per * 100) / 100 : qty);
     const lineSort = Number.isFinite(Number(item.sort)) && Number(item.sort) >= 0 ? Number(item.sort) : i;
     batch.push(
       db.prepare(

@@ -204,6 +204,49 @@ describe('schema.sql 完整建表与幂等', () => {
     expect([...sql.indexes].sort()).toEqual(expected);
   });
 
+  it('退货迁移：旧库 sale_items 带 CHECK(quantity>0) → 重建后允许负数量，数据保留且幂等', async () => {
+    const db = await createFakeD1();
+    // 构造 v0.17.530 之前的旧表：quantity 带 CHECK（退货负数量会被数据库拒绝）
+    await db.prepare(`CREATE TABLE sale_items (
+      id TEXT PRIMARY KEY, sale_id TEXT NOT NULL, item_id TEXT NOT NULL, client_id TEXT,
+      unit TEXT NOT NULL, quantity REAL NOT NULL CHECK (quantity > 0),
+      sale_price REAL NOT NULL DEFAULT 0, cost_price REAL NOT NULL DEFAULT 0, amount REAL NOT NULL DEFAULT 0,
+      happened_at TEXT, note TEXT DEFAULT '', created_by TEXT, sync_key TEXT,
+      sort INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    )`).run();
+    await db.prepare(
+      'INSERT INTO sale_items (id, sale_id, item_id, unit, quantity, amount, happened_at, note) VALUES (?,?,?,?,?,?,?,?)',
+    ).bind('old-1', 's1', 'i1', '斤', 2, 6, '2026-01-01', '老数据').run();
+    // 迁移前 CHECK 生效：负数量插不进去（退货必然失败）
+    await expect(db.prepare(
+      'INSERT INTO sale_items (id, sale_id, item_id, unit, quantity, amount) VALUES (?,?,?,?,?,?)',
+    ).bind('ret-0', 's1', 'i1', '斤', -1, -3).run()).rejects.toThrow(/CHECK/i);
+
+    resetSchemaState();
+    await ensureSchema(db as never);
+
+    // 表已重建为无 CHECK，旧行数据完整保留
+    const ddl = await db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='sale_items'")
+      .first<{ sql: string }>();
+    expect(ddl?.sql).not.toMatch(/CHECK\s*\(\s*quantity\s*>\s*0\s*\)/i);
+    const old = await db.prepare("SELECT quantity, amount, note FROM sale_items WHERE id = 'old-1'")
+      .first<{ quantity: number; amount: number; note: string }>();
+    expect(old).toMatchObject({ quantity: 2, amount: 6, note: '老数据' });
+    // 迁移后负数量（退货）可正常写入
+    await db.prepare(
+      'INSERT INTO sale_items (id, sale_id, item_id, unit, quantity, amount) VALUES (?,?,?,?,?,?)',
+    ).bind('ret-1', 's1', 'i1', '斤', -1, -3).run();
+    const ret = await db.prepare("SELECT quantity FROM sale_items WHERE id = 'ret-1'").first<{ quantity: number }>();
+    expect(ret?.quantity).toBe(-1);
+
+    // 幂等：再跑一轮不重建表、数据仍在（不会因已迁移而丢行/报错）
+    resetSchemaState();
+    await ensureSchema(db as never);
+    const cnt = await db.prepare('SELECT COUNT(*) AS n FROM sale_items').first<{ n: number }>();
+    expect(cnt?.n).toBe(2);
+  });
+
   it('已初始化老库（schema_version 最新、索引全缺）冷启动仍会补齐索引', async () => {
     const db = await createFakeD1();
     for (const stmt of statements()) await db.prepare(stmt).run();
