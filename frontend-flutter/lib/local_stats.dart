@@ -302,4 +302,6 @@ Future<List<Map<String, dynamic>>> localSaleDetail(String start, String end, Str
   return out;
 }
 
-double _r(num? v) => (v ?? 0) * 100.roundToDouble() >= 0 ? double.parse(((v ?? 0) * 100).round().toString()) / 100 : 0;
+/// 金额聚合保留 2 位（负数保留符号：毛利/欠款可为负，旧实现 `>= 0 ? ... : 0` 把负数抹成 0，
+/// 统计「按店结账」毛利/欠款因此显示 0）。
+double _r(num? v) => ((v ?? 0) * 100).round() / 100;

@@ -366,57 +366,54 @@ class _MyPageState extends State<MyPage> {
     } catch (_) {}
   }
 
-  /// 本地核算统计卡（仅老板）：记账天数（最早一笔记账至今）/ 当前店铺总笔数 / 店铺结余。
+  /// 本地核算统计卡（仅老板）：记账天数（当前店铺最早一笔记账至今）/ 当前店铺总笔数 / 店铺结余。
   /// 店铺结余 = 当前店铺全部月份毛利（售出 − 成本，不含进货——进货为全局支出，与交易页月度结余口径一致）。
   /// 原生读本地库镜像；Web 无本地库 → 直连服务器拉全量核算（数据量有限）。
   Future<void> _loadStats() async {
     try {
       List<Map<String, dynamic>> sales = [];
       List<Map<String, dynamic>> pays = [];
-      List<Map<String, dynamic>> buys = [];
       if (kIsWeb) {
         final results = await Future.wait([
           Api.instance.get('/sales'),
           Api.instance.get('/payments'),
-          Api.instance.get('/purchases'),
         ]);
         sales = ((results[0]['sales'] as List?) ?? []).cast<Map<String, dynamic>>();
         pays = ((results[1]['payments'] as List?) ?? []).cast<Map<String, dynamic>>();
-        buys = ((results[2]['purchases'] as List?) ?? []).cast<Map<String, dynamic>>();
       } else {
         sales = await LocalDb.getAll('sales');
         pays = await LocalDb.getAll('payments');
-        try {
-          buys = await LocalDb.getAll('purchases');
-        } catch (_) {}
       }
       if (!mounted) return;
-      // 记账天数：本地优先——取三种单据行级最早的日期到今天。
-      // 整单日期=行最大日期（0.17.309 整单口径），行级最早可能更早（进货 08-05 vs 整单 08-08），
-      // 本地行级表（sale_items/purchase_items 已随同步落库）与小程序 /stats/years 行级口径一致。
+      // 当前店铺（统计卡三项都按当前店铺口径；此前记账天数混入其他店铺/进货日期，天数偏大）
+      final selId = await SyncService.selectedClientId();
+      final curId = selId == null || selId.isEmpty ? null : selId;
+      // 记账天数：当前店铺最早一笔记账（出货行/收款），与店铺卡片 first_book_date 口径一致。
+      // 进货是全局记录（无店铺归属），不计入"当前店铺"的记账天数。
       var first = '';
-      String minD(String a, String b) {
-        if (a.isEmpty) return b;
-        if (b.isEmpty) return a;
-        return a.compareTo(b) <= 0 ? a : b;
+      void take(String cid, String h) {
+        if (curId != null && cid != curId) return;
+        if (h.isEmpty) return;
+        final d = h.length >= 10 ? h.substring(0, 10) : h;
+        if (first.isEmpty || d.compareTo(first) < 0) first = d;
       }
       if (kIsWeb) {
-        // Web 无本地库：直连服务器行级最早（/stats/years，直连形态非兜底）
-        try {
-          final y = await Api.instance.get('/stats/years').timeout(const Duration(seconds: 6));
-          first = '${y['first_date'] ?? ''}';
-        } catch (_) {}
+        // Web 无本地行级库：用已拉取的出货/收款明细（行级日期可能早于整单日期）
+        for (final s in sales) {
+          final cid = '${s['client_id'] ?? ''}';
+          take(cid, '${s['happened_at'] ?? ''}');
+          for (final it in ((s['items'] as List?) ?? []).cast<Map<String, dynamic>>()) {
+            take(cid, '${it['happened_at'] ?? ''}');
+          }
+        }
       } else {
-        for (final p in pays) first = minD(first, '${p['happened_at'] ?? ''}');
         try {
-          final si = await LocalDb.getAll('sale_items');
-          for (final r in si) first = minD(first, '${r['happened_at'] ?? ''}');
-        } catch (_) {}
-        try {
-          final pi = await LocalDb.getAll('purchase_items');
-          for (final r in pi) first = minD(first, '${r['happened_at'] ?? ''}');
+          for (final r in await LocalDb.getAll('sale_items')) {
+            take('${r['client_id'] ?? ''}', '${r['happened_at'] ?? ''}');
+          }
         } catch (_) {}
       }
+      for (final p in pays) take('${p['client_id'] ?? ''}', '${p['happened_at'] ?? ''}');
       var days = 0;
       final f = DateTime.tryParse(first);
       if (f != null) {
@@ -429,7 +426,6 @@ class _MyPageState extends State<MyPage> {
       }
       // 店铺结余 = 当前店铺全部月份毛利（售出 − 成本，不含进货）
       // 与交易页月度结余同源：行级 sale_items（整单嵌套 items 可能缺 cost_price 快照导致两端对不上，实证差异）
-      final selId = await SyncService.selectedClientId();
       await Money.refresh(); // 同步服务器舍入配置（与交易页/服务器口径一致，避免本地旧 digits 算错）
       // 本店交易数量 = 商品数量（当前店铺出货明细行数，一张单多商品=多行——用户"应该是商品的数量"）
       // 直读行级 sale_items（去单据化主记录，账本/统计/对账同源）：整单镜像 items 是派生缓存，

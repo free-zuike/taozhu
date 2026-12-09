@@ -149,15 +149,18 @@ describe('统计区间', () => {
     expect(bd.shop_days).toBeUndefined();
   });
 
-  it('clients 区间过滤（全部店铺）', async () => {
+  it('clients 区间过滤（全部店铺）；欠款=全部历史，不随区间缩成 0', async () => {
     const res = await call(env, 'GET', '/api/v1/stats/clients?start=2026-09-01&end=2026-09-30', token);
-    const d = (await res.json()) as { clients: Array<{ name: string; sales_total: number; paid_total: number; gross_profit: number }> };
+    const d = (await res.json()) as { clients: Array<{ name: string; sales_total: number; paid_total: number; gross_profit: number; debt: number }> };
     const a = d.clients.find((x) => x.name === 'A店')!;
     const b = d.clients.find((x) => x.name === 'B店')!;
     expect(a.sales_total).toBe(50);
     expect(a.paid_total).toBe(30);
     expect(a.gross_profit).toBe(25);
     expect(b.sales_total).toBe(40);
+    // A店 7 月还有 100 未收：区间视图欠款仍应是全部历史 150−30=120（旧实现按区间算成 20）
+    expect(a.debt).toBe(120);
+    expect(b.debt).toBe(40);
   });
 
   it('clients 无区间=全部历史累计', async () => {

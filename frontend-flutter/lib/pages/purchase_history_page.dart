@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import '../api.dart';
 import '../local_db.dart';
 import '../log.dart';
@@ -38,8 +39,14 @@ class _PurchaseHistoryPageState extends State<PurchaseHistoryPage> {
   /// 月份只由顶部月份选择器控制（pickMonth）——滚动不再联动切月（对齐交易页 0.17.317；
   /// 原实现列表滚动时顶部月份跟随日期头并重算统计=滑动变月，用户否决）
   late final ScrollController _listCtrl = ScrollController();
-  /// 日期头 GlobalKey：仅月份选择器跳转定位用（_scrollToMonth），不再滚动联动
+  /// 日期头 GlobalKey：月份选择器跳转定位 + 滚动联动
   final Map<String, GlobalKey> _dateHeaderKeys = {};
+  /// 列表日期分组（降序）：ListView 懒挂载，远处日期头没有 context，
+  /// 月份跳转需按"组索引→滚动偏移"估算后再精确对齐
+  List<String> _groupDates = const [];
+  /// 月份跳转进行中：期间跳过滚动联动，避免途经的中间月份反复改选中月/统计
+  bool _monthJumping = false;
+  int _monthJumpToken = 0;
   /// 附件计数：明细行（purchase_item）与单据（purchase）各一份；行级查空回退单据
   final Map<String, int> _buyLineAttachCount = {};
   final Map<String, int> _buyAttachCount = {};
@@ -102,16 +109,75 @@ class _PurchaseHistoryPageState extends State<PurchaseHistoryPage> {
     _scrollToMonth();
   }
 
-  /// 滚动到所选月份第一个日期头（月份选择器跳转；无该月数据则停留在原位）
+  /// 选中月份后让列表滚到该月第一条。ListView 懒挂载 → 远处日期头没有 context，
+  /// ensureVisible 找不到；先按组索引估算位置，再用已挂载的最近日期头校正（最多 5 轮），
+  /// 最后 ensureVisible 精确对齐（此前选远月份列表纹丝不动）。
   void _scrollToMonth() {
     final prefix = '${_selYear}-${_selMonth.toString().padLeft(2, '0')}';
-    final key = _dateHeaderKeys.entries
-        .where((e) => e.key.startsWith(prefix))
-        .map((e) => e.value)
+    final token = ++_monthJumpToken;
+    _monthJumping = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, 0));
+  }
+
+  void _jumpStep(String prefix, int token, int round) {
+    if (!mounted || token != _monthJumpToken) return;
+    if (!_listCtrl.hasClients) {
+      _monthJumping = false;
+      return;
+    }
+    final target = _dateHeaderKeys.entries
+        .where((e) => e.key.startsWith(prefix) && e.value.currentContext != null)
+        .map((e) => e.value.currentContext!)
         .firstOrNull;
-    final ctx = key?.currentContext;
-    if (ctx == null) return;
-    Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 250), alignment: 0);
+    if (target != null) {
+      _monthJumping = true;
+      Scrollable.ensureVisible(target, duration: const Duration(milliseconds: 300), alignment: 0.0)
+          .whenComplete(() {
+        if (token == _monthJumpToken) _monthJumping = false;
+      });
+      return;
+    }
+    final dates = _groupDates;
+    final targetIdx = dates.indexWhere((d) => d.startsWith(prefix));
+    if (targetIdx < 0) {
+      _monthJumping = false; // 该月没有记录
+      return;
+    }
+    if (round >= 5) {
+      _monthJumping = false;
+      return;
+    }
+    final pos = _listCtrl.position;
+    final max = pos.maxScrollExtent;
+    if (!max.isFinite || max <= 0) {
+      if (round < 5) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, round + 1));
+      } else {
+        _monthJumping = false;
+      }
+      return;
+    }
+    int? nearIdx;
+    double? nearOffset;
+    for (final e in _dateHeaderKeys.entries) {
+      final ctx = e.value.currentContext;
+      if (ctx == null) continue;
+      final idx = dates.indexOf(e.key);
+      if (idx < 0) continue;
+      final ro = ctx.findRenderObject();
+      if (ro == null) continue;
+      final offset = RenderAbstractViewport.of(ro).getOffsetToReveal(ro, 0.0).offset;
+      if (nearIdx == null || (idx - targetIdx).abs() < (nearIdx - targetIdx).abs()) {
+        nearIdx = idx;
+        nearOffset = offset;
+      }
+    }
+    final avg = max / dates.length;
+    final estimate = nearIdx == null
+        ? max * targetIdx / dates.length
+        : nearOffset! + (targetIdx - nearIdx) * avg;
+    pos.jumpTo(estimate.clamp(pos.minScrollExtent, max).toDouble());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, round + 1));
   }
 
   static String _fmt(DateTime d) =>
@@ -895,6 +961,8 @@ class _PurchaseHistoryPageState extends State<PurchaseHistoryPage> {
     for (final l in sortedLines) {
       (grouped['${l['date']}'] ??= []).add(l);
     }
+    // 月份选择跳转用（ListView 懒挂载，未挂载日期头没有 context）
+    _groupDates = grouped.keys.toList(growable: false);
     return NotificationListener<ScrollNotification>(
       onNotification: _syncMonthWithScroll,
       child: RefreshIndicator(
@@ -947,6 +1015,7 @@ class _PurchaseHistoryPageState extends State<PurchaseHistoryPage> {
 
   /// 进货列表与顶部统计联动：滚动时按视口内最顶部日期头切统计月份（对齐出货 ledger 联动）
   bool _syncMonthWithScroll(ScrollNotification n) {
+    if (_monthJumping) return false; // 月份跳转途经的中间日期头不参与联动
     if (n is ScrollStartNotification || n is ScrollUpdateNotification || n is ScrollEndNotification) {
       double? bestTop;
       String? bestDate;

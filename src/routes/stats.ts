@@ -134,6 +134,24 @@ statsRouter.get('/clients', async (c) => {
     const id = x.cid;
     paidMap.set(id, (paidMap.get(id) ?? 0) + r((Number(x.amount) || 0) + (Number(x.waived) || 0)));
   }
+  // 欠款=全部历史累计（店铺真实欠款，不随所选区间变 0）：
+  // 出货按各店抹零配置重算累计，收款逐笔舍入累加——与 /clients 的 debt 同口径。
+  const allSaleByClient = new Map<string, Array<{ sale_id: string; happened_at: string | null; amount: number }>>();
+  for (const x of core.saleItems) {
+    const arr = allSaleByClient.get(x.client_id) ?? [];
+    arr.push({ sale_id: x.sale_id, happened_at: x.happened_at, amount: Number(x.amount) || 0 });
+    allSaleByClient.set(x.client_id, arr);
+  }
+  const allSalesMap = new Map<string, number>();
+  for (const [cid, rows] of allSaleByClient) {
+    const cfg = roundCfgMap.get(cid) ?? { stage: 'none' as const, unit: 'yuan' as const, carry: null };
+    allSalesMap.set(cid, salesSideRounded(rows, cfg.stage, cfg.unit, cfg.carry, money));
+  }
+  const allPaidMap = new Map<string, number>();
+  for (const x of core.payments) {
+    allPaidMap.set(x.client_id, (allPaidMap.get(x.client_id) ?? 0) + r((Number(x.amount) || 0) + (Number(x.waived) || 0)));
+  }
+  const debtOf = (id: string) => r((allSalesMap.get(id) ?? 0) - (allPaidMap.get(id) ?? 0));
   const clients = clientRows.results
     .map((c2) => ({
       id: c2.id, name: c2.name,
@@ -145,7 +163,7 @@ statsRouter.get('/clients', async (c) => {
     can_see_profit: canSeeProfit,
     clients: clients.map((c2) => ({
       id: c2.id, name: c2.name, sales_total: r(c2.sales_total), paid_total: r(c2.paid_total),
-      gross_profit: canSeeProfit ? r(c2.gross_profit) : 0, debt: r(c2.sales_total - c2.paid_total),
+      gross_profit: canSeeProfit ? r(c2.gross_profit) : 0, debt: debtOf(c2.id),
     })),
   });
 });

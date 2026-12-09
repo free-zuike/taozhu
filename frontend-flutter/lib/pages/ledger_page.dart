@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -67,8 +68,14 @@ class _LedgerPageState extends State<LedgerPage> {
   bool _mLoaded = false; // 月度结余是否已加载（未加载显示占位符，不闪 0）
   int _selYear = DateTime.now().year; // 月度结余所选年份（头部月份切换）
   int _selMonth = DateTime.now().month; // 所选月份
-  /// 日期头 GlobalKey：仅月份选择器跳转定位用（_scrollToMonth），不再滚动联动
+  /// 日期头 GlobalKey：月份选择器跳转定位 + 滚动联动（取视口内最顶部日期头）
   final Map<String, GlobalKey> _dateHeaderKeys = {};
+  /// 列表日期分组（降序）：ListView 懒挂载，远处日期头没有 context，
+  /// 月份跳转需按"组索引→滚动偏移"估算后再精确对齐
+  List<String> _groupDates = const [];
+  /// 月份跳转进行中：期间跳过滚动联动，避免跳转途经的中间月份反复改选中年月/重算统计
+  bool _monthJumping = false;
+  int _monthJumpToken = 0;
   ScrollController? _flowCtrl;
 
   @override
@@ -220,20 +227,85 @@ class _LedgerPageState extends State<LedgerPage> {
       _selMonth = picked.month;
     });
     _loadMonthly(); // 月度结余卡数据跟随选中月份
-    _scrollToMonth(picked.year, picked.month);
+    _jumpToMonth(picked.year, picked.month);
   }
 
-  /// 选中月份后：滚动列表到该月第一条（精确滚动到日期头）
-  void _scrollToMonth(int year, int month) {
+  /// 选中月份后让列表滚到该月第一条。
+  /// ListView 懒挂载 → 远处日期头没有 context，`ensureVisible` 直接找不到；
+  /// 因此先按"日期组索引比例"估算滚动位置，再根据已挂载的最近日期头修正（最多 4 轮），
+  /// 最后 ensureVisible 精确对齐。此前直接 ensureVisible，选远月份时列表纹丝不动（用户反馈）。
+  void _jumpToMonth(int year, int month) {
     final prefix = '${year.toString().padLeft(4, '0')}-${month.toString().padLeft(2, '0')}';
-    final key = _dateHeaderKeys.entries
-        .where((e) => e.key.startsWith(prefix))
-        .map((e) => e.value)
-        .firstOrNull;
-    final ctx = key?.currentContext;
-    if (ctx != null) {
-      Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 400), alignment: 0.0);
+    final token = ++_monthJumpToken;
+    _monthJumping = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, 0));
+  }
+
+  void _jumpStep(String prefix, int token, int round) {
+    if (!mounted || token != _monthJumpToken) return;
+    final ctrl = _flowCtrl;
+    if (ctrl == null || !ctrl.hasClients) {
+      _monthJumping = false;
+      return;
     }
+    // 目标月已挂载：精确滚动到该月第一条（动画结束后恢复滚动联动）
+    final target = _dateHeaderKeys.entries
+        .where((e) => e.key.startsWith(prefix) && e.value.currentContext != null)
+        .map((e) => e.value.currentContext!)
+        .firstOrNull;
+    if (target != null) {
+      _monthJumping = true;
+      Scrollable.ensureVisible(target, duration: const Duration(milliseconds: 300), alignment: 0.0)
+          .whenComplete(() {
+        if (token == _monthJumpToken) _monthJumping = false;
+      });
+      return;
+    }
+    final dates = _groupDates;
+    final targetIdx = dates.indexWhere((d) => d.startsWith(prefix));
+    if (targetIdx < 0) {
+      _monthJumping = false; // 该月没有记录
+      return;
+    }
+    if (round >= 5) {
+      _monthJumping = false;
+      return;
+    }
+    final pos = ctrl.position;
+    final max = pos.maxScrollExtent;
+    if (!max.isFinite || max <= 0) {
+      // 布局尚未完成/内容不滚动：再等一帧重试
+      if (round < 5) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, round + 1));
+      } else {
+        _monthJumping = false;
+      }
+      return;
+    }
+    // 找一个已挂载、离目标最近日期头，用它的真实滚动偏移校正估算
+    int? nearIdx;
+    double? nearOffset;
+    for (final e in _dateHeaderKeys.entries) {
+      final ctx = e.value.currentContext;
+      if (ctx == null) continue;
+      final idx = dates.indexOf(e.key);
+      if (idx < 0) continue;
+      final ro = ctx.findRenderObject();
+      if (ro == null) continue;
+      final viewport = RenderAbstractViewport.of(ro);
+      final offset = viewport.getOffsetToReveal(ro, 0.0).offset;
+      if (nearIdx == null || (idx - targetIdx).abs() < (nearIdx - targetIdx).abs()) {
+        nearIdx = idx;
+        nearOffset = offset;
+      }
+    }
+    // 平均每组高度（组高不一，靠下一轮用新挂载的日期头继续收敛）
+    final avg = max / dates.length;
+    final estimate = nearIdx == null
+        ? max * targetIdx / dates.length
+        : nearOffset! + (targetIdx - nearIdx) * avg;
+    pos.jumpTo(estimate.clamp(pos.minScrollExtent, max).toDouble());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, round + 1));
   }
 
   /// 交易列表与顶部统计联动：滚动时按视口内最顶部日期头切统计月份（对齐 0.17.316 联动，
@@ -246,6 +318,7 @@ class _LedgerPageState extends State<LedgerPage> {
   }
 
   void _syncMonthFromViewport() {
+    if (_monthJumping) return; // 月份跳转途经的中间日期头不参与联动
     double? bestTop;
     String? bestDate;
     for (final e in _dateHeaderKeys.entries) {
@@ -1618,6 +1691,8 @@ class _LedgerPageState extends State<LedgerPage> {
     for (final l in lines) {
       (grouped['${l['date']}'] ??= []).add(l);
     }
+    // 月份选择跳转用（ListView 懒挂载，未挂载日期头没有 context）
+    _groupDates = grouped.keys.toList(growable: false);
     return NotificationListener<ScrollNotification>(
       onNotification: _syncMonthWithScroll,
       child: RefreshIndicator(

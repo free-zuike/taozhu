@@ -490,17 +490,7 @@ class _StatsPageState extends State<StatsPage> {
                     const SizedBox(height: 20),
                     _sectionTitle('按店结账（元）'),
                     const SizedBox(height: 8),
-                    for (final (i, c) in _clientsStats.indexed)
-                      _rankCard(
-                        i + 1,
-                        _success,
-                        '${c['name']}',
-                        '出货 ¥${fmtMoney(_num(c['sales_total']))} · 已收 ¥${fmtMoney(_num(c['paid_total']))}${_canSeeProfit ? ' · 毛利 ¥${fmtMoney(_num(c['gross_profit']))}' : ''}',
-                        '欠 ¥${fmtByUnit(_num(c['sales_total']) - _num(c['paid_total']), displayUnitOf(c['round_stage'], c['round_unit']))}',
-                        amountColor: _num(c['sales_total']) > _num(c['paid_total'])
-                            ? _danger
-                            : _success,
-                      ),
+                    for (final (i, c) in _clientsStats.indexed) _clientStatCard(i, c),
                     if (_clientsStats.isEmpty) _empty('该区间暂无数据', Icons.store_outlined),
                   ],
                 ],
@@ -822,6 +812,26 @@ class _StatsPageState extends State<StatsPage> {
                   fontSize: 14, fontWeight: FontWeight.w700, color: amountColor ?? _primary)),
         ],
       ),
+    );
+  }
+
+  /// 按店结账卡片：本区间出货/收款/毛利 + 该店**全部历史**欠款。
+  /// 欠款不按区间重算——否则老欠款在"本月/今日"视图里显示 0（用户"为什么有些是显示0"）。
+  Widget _clientStatCard(int i, Map<String, dynamic> c) {
+    final cSales = _num(c['sales_total']);
+    final cPaid = _num(c['paid_total']);
+    final cGross = _num(c['gross_profit']);
+    final cDebt = c['debt'] != null ? _num(c['debt']) : cSales - cPaid;
+    final noTxn = cSales == 0 && cPaid == 0 && cGross == 0;
+    return _rankCard(
+      i + 1,
+      _success,
+      '${c['name']}',
+      noTxn
+          ? '本期无出货/收款'
+          : '出货 ¥${fmtMoney(cSales)} · 已收 ¥${fmtMoney(cPaid)}${_canSeeProfit ? ' · 毛利 ¥${fmtMoney(cGross)}' : ''}',
+      '欠 ¥${fmtByUnit(cDebt, displayUnitOf(c['round_stage'], c['round_unit']))}',
+      amountColor: cDebt > 0 ? _danger : _success,
     );
   }
 
