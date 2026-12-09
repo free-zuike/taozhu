@@ -1796,6 +1796,10 @@ class _LedgerPageState extends State<LedgerPage> {
     // 店员无进价数据只显示重量·售价）
     // 无明细坏行（服务端 item_id 空 JOIN 失败）：不显示"售价¥0.00"，给清晰标记且可长按删除
     final isDirtyLine = itemName.trim().isEmpty;
+    // 退货行（数量<0）：显示"退货 3斤"而不是"重量-3斤"，金额显示 -¥9.00
+    final qtyD = double.tryParse(qty);
+    final isReturn = qtyD != null && qtyD < 0;
+    final qtyText = isReturn && qty.startsWith('-') ? qty.substring(1) : qty;
     final priceLine = StringBuffer();
     if (isDirtyLine) {
       priceLine.write('（无明细 · 长按删除该脏行）');
@@ -1804,7 +1808,7 @@ class _LedgerPageState extends State<LedgerPage> {
       if (!_isStaff && costPrice != null && costPrice > 0) priceLine.write('进价 ¥${fmtPrice(costPrice.toDouble())} · ');
       // 用户定稿：重量在前（带字面「重量」标签），× 连接售价在后
       if (qty.isNotEmpty) {
-        priceLine.write('重量$qty$unit × 售价 ¥${fmtPrice(salePrice?.toDouble() ?? 0)}');
+        priceLine.write('${isReturn ? '退货' : '重量'}$qtyText$unit × 售价 ¥${fmtPrice(salePrice?.toDouble() ?? 0)}');
       } else {
         priceLine.write('售价 ¥${fmtPrice(salePrice?.toDouble() ?? 0)}');
       }
@@ -1922,8 +1926,10 @@ class _LedgerPageState extends State<LedgerPage> {
                       ],
                     ),
                   ),
-                  Text('¥${_fmtLineAmt((l['amount'] as num?)?.toDouble() ?? 0, l)}',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: c.danger)),
+                  Text(
+                      '${isReturn ? '-¥' : '¥'}${_fmtLineAmt(((l['amount'] as num?)?.toDouble() ?? 0).abs(), l)}',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700,
+                          color: isReturn ? c.warning : c.danger)),
                 ],
               ),
             ),

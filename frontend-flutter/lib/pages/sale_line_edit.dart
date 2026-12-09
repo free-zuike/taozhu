@@ -39,13 +39,17 @@ Future<Map<String, dynamic>?> editSaleLine(
   final goodsDeleted = goodsId.isNotEmpty && !allItems.any((x) => '${x['id']}' == goodsId);
   Map<String, dynamic>? choseItem;
 
-  final qtyCtrl = TextEditingController(text: '${line['quantity'] ?? ''}');
+  final qtyOrig = double.tryParse('${line['quantity'] ?? ''}') ?? 0;
+  /// 退货行（数量为负）：数量输入框显示绝对值，保存时按开关还原符号。
+  /// 此前输入框直接放 "-3" 且校验要求 >0 → 只改退货价格也提示"请输入有效的数量"。
+  var isReturn = qtyOrig < 0;
+  final qtyCtrl = TextEditingController(text: _fmtNum(qtyOrig.abs()));
   final unitCtrl = TextEditingController(text: '${line['unit'] ?? ''}');
   final salePrice = (line['sale_price'] as num?)?.toDouble() ?? 0;
   final origCost = (line['cost_price'] as num?)?.toDouble() ?? 0;
   final origCountQty = (line['count_qty'] as num?)?.toDouble();
   final countCtrl = TextEditingController(
-      text: origCountQty != null && origCountQty > 0 ? origCountQty.toString() : '');
+      text: origCountQty != null && origCountQty != 0 ? _fmtNum(origCountQty.abs()) : '');
   final priceCtrl = TextEditingController(
       text: salePrice > 0 ? salePrice.toString() : '');
   final costCtrl = TextEditingController(
@@ -69,6 +73,19 @@ Future<Map<String, dynamic>?> editSaleLine(
               NumberPadField(
                 controller: qtyCtrl,
                 label: '数量',
+                helperText: isReturn ? '退货：库存加回、欠款减少（数量按正数填）' : null,
+              ),
+              Row(
+                children: [
+                  Checkbox(
+                    value: isReturn,
+                    onChanged: (v) => setDlg(() => isReturn = v ?? false),
+                  ),
+                  const Expanded(
+                    child: Text('退货（记为负数，库存加回、欠款减少；可补录往日）',
+                        style: TextStyle(fontSize: 13)),
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
               TextField(controller: unitCtrl, decoration: const InputDecoration(labelText: '单位（斤/件/箱…）')),
@@ -227,14 +244,18 @@ Future<Map<String, dynamic>?> editSaleLine(
   if (ok != true || !context.mounted) return null;
 
   // 校验与取值（缺省沿用原值，避免误清空破坏数据）
-  final qty = double.tryParse(qtyCtrl.text.trim());
-  if (qty == null || qty <= 0) {
+  // 数量框按正数输入；退货开关决定符号（负数=退货，库存加回/欠款减少）
+  final qtyAbs = double.tryParse(qtyCtrl.text.trim());
+  if (qtyAbs == null || !qtyAbs.isFinite || qtyAbs <= 0) {
     toast(context, '请输入有效的数量');
     return null;
   }
+  final qty = isReturn ? -qtyAbs : qtyAbs;
   final unit = unitCtrl.text.trim().isEmpty ? '${line['unit'] ?? ''}' : unitCtrl.text.trim();
   final countParsed = double.tryParse(countCtrl.text.trim());
-  final countQty = (countParsed != null && countParsed > 0) ? countParsed : null;
+  final countQty = (countParsed != null && countParsed > 0)
+      ? (isReturn ? -countParsed : countParsed)
+      : null;
   // 售价 ≤ 0 或留空视为不改价（与服务端行级编辑口径一致：sale_price > 0 才生效，否则沿用原价）
   final priceParsed = double.tryParse(priceCtrl.text.trim());
   final price = (priceParsed != null && priceParsed > 0) ? priceParsed : salePrice;
@@ -258,7 +279,7 @@ Future<Map<String, dynamic>?> editSaleLine(
       (origQty != null && qty == origQty) && unit == origUnit && price == salePrice &&
       (cost == null ? origCost == 0 : cost == origCost) &&
       date == origDate && note == origNote &&
-      ((origCountQty == null || origCountQty <= 0) ? countQty == null : (countQty != null && countQty == origCountQty));
+      ((origCountQty == null || origCountQty == 0) ? countQty == null : (countQty != null && countQty == origCountQty));
   if (unchanged) return null;
 
   try {
@@ -365,3 +386,6 @@ Future<Map<String, dynamic>?> editSaleLine(
     return null;
   }
 }
+
+/// 数量显示：整数不带 ".0"（12.0 → 12），小数原样（12.5）
+String _fmtNum(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
