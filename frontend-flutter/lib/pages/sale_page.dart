@@ -2281,29 +2281,27 @@ double _fifoCost(
                 ),
               ),
               const SizedBox(width: 4),
-              // 退货开关（仅 App）：数量/金额记为负数、库存加回、欠款减少；
-              // 行日期可单独改（补录前一两天的退货）。Web 端暂不支持（REST 仍校验正数量）
-              if (!kIsWeb) ...[
-                TextButton(
-                  onPressed: () => setState(() {
-                    row.isReturn = !row.isReturn;
-                    row.quantity = -row.quantity;
-                    // 输入框同步符号（键盘 "-" 键/再点退货都能看到当前状态）
-                    row.qtyCtrl.text = row.quantity == 0
-                        ? (row.isReturn ? '-' : '')
-                        : fmtNumInput(row.quantity);
-                  }),
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 30),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    foregroundColor: row.isReturn ? c.danger : c.textSub,
-                    backgroundColor: row.isReturn ? c.danger.withOpacity(0.10) : null,
-                  ),
-                  child: Text(row.isReturn ? '退货' : '退',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              // 退货开关（三端一致）：数量/金额记为负数、库存加回、欠款减少；
+              // 行日期可单独改（补录前一两天的退货）
+              TextButton(
+                onPressed: () => setState(() {
+                  row.isReturn = !row.isReturn;
+                  row.quantity = -row.quantity;
+                  // 输入框同步符号（键盘 "-" 键/再点退货都能看到当前状态）
+                  row.qtyCtrl.text = row.quantity == 0
+                      ? (row.isReturn ? '-' : '')
+                      : fmtNumInput(row.quantity);
+                }),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(0, 30),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  foregroundColor: row.isReturn ? c.danger : c.textSub,
+                  backgroundColor: row.isReturn ? c.danger.withOpacity(0.10) : null,
                 ),
-                const SizedBox(width: 4),
-              ],
+                child: Text(row.isReturn ? '退货' : '退',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              ),
+              const SizedBox(width: 4),
               // 行级附件：该条商品独立凭证（仅编辑已有明细行；新建未提交行无行 id）
               if (row.rowId.isNotEmpty) ...[
                 const SizedBox(width: 4),

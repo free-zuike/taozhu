@@ -164,7 +164,7 @@ statsRouter.get('/clients', async (c) => {
     clients: clients.map((c2) => ({
       id: c2.id, name: c2.name, sales_total: r(c2.sales_total), paid_total: r(c2.paid_total),
       gross_profit: canSeeProfit ? r(c2.gross_profit) : 0, debt: debtOf(c2.id),
-    })),
+    })).filter((c2) => c2.sales_total !== 0 || c2.paid_total !== 0 || c2.gross_profit !== 0 || c2.debt !== 0),
   });
 });
 

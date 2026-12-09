@@ -495,7 +495,8 @@ async function importClientTrades(c: Client) {
       const date = (cells[1] || '').trim();
       const itemName = (cells[3] || '').trim();
       const qty = Number(cells[4]);
-      if (!qty || qty <= 0) { skip++; continue; }
+      // 负数量=退货（导出后再导入不再丢退货行）
+      if (!qty) { skip++; continue; }
       if (type === '收款' || type === 'payment') {
         await request('/payments', 'POST', {
           client_id: c.id, happened_at: date, amount: Number(cells[7] || cells[6] || 0),

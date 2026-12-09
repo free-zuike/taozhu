@@ -19,10 +19,10 @@
       </view>
     </view>
 
-    <scroll-view scroll-y class="flow">
+    <scroll-view scroll-y class="flow" :scroll-into-view="scrollTarget" @scroll="onFlowScroll">
     <!-- 进货流水：按日期分组 + 行级卡片平铺（对齐 App 出货/进货流式列表） -->
     <view v-for="g in buyGroups" :key="g.date">
-      <view class="day-bar" @click="openBuyBatch(g.date)">
+      <view class="day-bar" :id="'day-' + g.date" :data-date="g.date" @click="openBuyBatch(g.date)">
         <text class="mi day-ic">&#xe742;</text>
         <text class="day-name">{{ g.week }}</text>
         <text class="day-total">{{ g.count }} 件 · 合计 ¥{{ fmt(g.amount) }}</text>
@@ -134,7 +134,7 @@ import { onWs, offWs } from '../../ws';
 
 import { useThemeVars } from '../../theme';
 const { tv, patternSrc } = useThemeVars();
-import { ref, computed } from 'vue';
+import { ref, computed, nextTick } from 'vue';
 ;
 ;
 import { request, getToken, getAttachments, uploadAttachment, deleteAttachment, attachmentUrl } from '../../api';
@@ -146,6 +146,39 @@ const selYear = ref(new Date().getFullYear());
 const selMonth = ref(new Date().getMonth() + 1);
 const pad = (n: number) => String(n).padStart(2, '0');
 const monthVal = computed(() => `${selYear.value}-${pad(selMonth.value)}`);
+/// 月份选择后滚动目标（scroll-into-view；先清空再设置确保重复选择也生效）
+const scrollTarget = ref('');
+/// 程序化滚动期间忽略滚动联动（避免途经月份改回去）
+let monthJumpUntil = 0;
+let monthSyncTimer: ReturnType<typeof setTimeout> | null = null;
+function onFlowScroll() {
+  if (Date.now() < monthJumpUntil) return;
+  if (monthSyncTimer) return;
+  monthSyncTimer = setTimeout(() => {
+    monthSyncTimer = null;
+    try {
+      uni.createSelectorQuery().selectAll('.day-bar').boundingClientRect((res: any) => {
+        const rects: Array<any> = Array.isArray(res) ? res : [res];
+        let best: { top: number; date: string } | null = null;
+        for (const r of rects) {
+          const date = String(r?.dataset?.date || '');
+          if (!date || date.length < 7) continue;
+          if (r.top > -60 && r.top < 150 && (!best || r.top < best.top)) best = { top: r.top, date };
+        }
+        if (!best) return;
+        const y = Number(best.date.slice(0, 4));
+        const m = Number(best.date.slice(5, 7));
+        if (!y || !m) return;
+        if (y !== selYear.value || m !== selMonth.value) {
+          userPickedMonth = true;
+          selYear.value = y;
+          selMonth.value = m;
+          calcMonthly();
+        }
+      }).exec();
+    } catch (_) {}
+  }, 120);
+}
 // 年月直接选择（对齐对账单 fields=month 原生选择器；不提供未来月，无需钳制）
 function onPickMonth(e: { detail: { value: string } }) {
   const [y, m] = e.detail.value.split('-').map(Number);
@@ -154,6 +187,14 @@ function onPickMonth(e: { detail: { value: string } }) {
     selYear.value = y;
     selMonth.value = m;
     calcMonthly();
+    // 选月份 → 列表滚到该月第一条（对齐 App 双向联动；列表仍全量）
+    const prefix = `${y}-${pad(m)}`;
+    const g = buyGroups.value.find((x) => x.date.startsWith(prefix));
+    if (g) {
+      monthJumpUntil = Date.now() + 600;
+      scrollTarget.value = '';
+      nextTick(() => { scrollTarget.value = `day-${g.date}`; });
+    }
   }
 }
 /// 用户是否手动切换过月份（手动后不自动跳最后记录月份；默认=最后一条有记录的月份）
@@ -271,8 +312,8 @@ function monthRange(): { from: string; to: string } {
   return { from, to };
 }
 
-// 月份只由顶部月份选择器控制（pickMonth），滚动不再联动切月（对齐交易页 0.17.317；
-// 原实现 onFlowScroll 按列表首组日期强制切月并重算=滚动时顶部月份乱跳，已删除）
+// 月份↔列表双向联动（对齐 App）：滚动按视口最顶部日期头切月（节流在 onFlowScroll）；
+// 选月份用 scroll-into-view 定位到该月第一条（列表仍全量，不按月过滤）
 
 async function load() {
   try {

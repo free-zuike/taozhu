@@ -79,6 +79,43 @@ function roundVal(d: TemplateData, v: number): number {
   return d.roundMode ? Math.round(v * 100) / 100 : v;
 }
 
+/// 一条出货记录拆成行（兼容两种数据形态）：
+/// - 行级（/sales 返回 sale_items）：无 items，直接取 amount/happened_at/item_name/quantity/unit
+/// - 整单旧形态：遍历 items（行日期可早于整单日期）
+function saleLines(s: Record<string, any>): Array<{ date: string; amount: number; name: string; qty: string }> {
+  const orderDate = dateOf(s['happened_at']);
+  const items = Array.isArray(s['items']) ? s['items'] : [];
+  if (items.length === 0) {
+    const note = String(s['note'] ?? '').trim();
+    return [{
+      date: orderDate,
+      amount: numOf(s['amount'] ?? s['total']),
+      name: String(s['item_name'] ?? (note || '（无明细）')),
+      qty: s['quantity'] == null ? '' : `${s['quantity']}${s['unit'] ?? ''}`,
+    }];
+  }
+  return items.map((it: Record<string, any>) => ({
+    date: dateOf(it['happened_at']) || orderDate,
+    amount: numOf(it['amount']),
+    name: String(it['item_name'] ?? ''),
+    qty: `${it['quantity'] ?? ''}${it['unit'] ?? ''}`,
+  }));
+}
+
+/// 出货/退货拆分（负金额行=退货）：出货合计只算正数，退货单列；欠款仍按净额
+function saleSplit(d: TemplateData): { gross: number; returns: number } {
+  let gross = 0;
+  let returns = 0;
+  for (const s of d.sales) {
+    for (const l of saleLines(s)) {
+      const v = roundVal(d, l.amount);
+      if (v < 0) returns += v;
+      else gross += v;
+    }
+  }
+  return { gross, returns };
+}
+
 function fmtMoney(v: number): string {
   return (Math.round(v * 100) / 100).toFixed(2);
 }
@@ -103,18 +140,15 @@ function dailyOf(d: TemplateData): { days: number[]; total: number } {
   const arr = new Array<number>(daysInMonth).fill(0);
   let total = 0;
   for (const s of d.sales) {
-    const orderDate = dateOf(s['happened_at']);
-    const items = Array.isArray(s['items']) ? s['items'] : [];
-    for (const it of items) {
-      const id = String(it['happened_at'] ?? '');
-      const dd = id.length >= 10 ? id.slice(0, 10) : orderDate;
+    for (const l of saleLines(s)) {
+      const dd = l.date;
       if (dd.length < 10) continue;
       const dy = parseInt(dd.slice(0, 4), 10) || 0;
       const dm = parseInt(dd.slice(5, 7), 10) || 0;
       if (dy !== y || dm !== m) continue;
       const day = parseInt(dd.slice(8, 10), 10) || 1;
       if (day < 1 || day > daysInMonth) continue;
-      const v = roundVal(d, numOf(it['amount']));
+      const v = roundVal(d, l.amount);
       arr[day - 1] += v;
       total += v;
     }
@@ -122,22 +156,12 @@ function dailyOf(d: TemplateData): { days: number[]; total: number } {
   return { days: arr, total };
 }
 
-/// 出货明细行（每件商品一行）
+/// 出货明细行（每件商品一行；行级/整单两种数据形态统一）
 function detailLines(d: TemplateData): string[][] {
   const out: string[][] = [];
   for (const s of d.sales) {
-    const orderDate = dateOf(s['happened_at']);
-    const items = Array.isArray(s['items']) ? s['items'] : [];
-    if (items.length === 0) {
-      const note = String(s['note'] ?? '').trim();
-      out.push([orderDate, note ? note : '（无明细）', '', fmtMoneyU(numOf(s['total']), d.displayUnit)]);
-      continue;
-    }
-    for (const it of items) {
-      const id = String(it['happened_at'] ?? '');
-      const dstr = id.length >= 10 ? id.slice(0, 10) : orderDate;
-      out.push([dstr, String(it['item_name'] ?? ''), `${it['quantity'] ?? ''}${it['unit'] ?? ''}`,
-        fmtMoneyU(numOf(it['amount']), d.displayUnit)]);
+    for (const l of saleLines(s)) {
+      out.push([l.date, l.name, l.qty, fmtMoneyU(l.amount, d.displayUnit)]);
     }
   }
   return out;
@@ -150,8 +174,9 @@ function replaceVars(text: string, d: TemplateData): string {
   const today = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
   const fromY = parseInt(d.from.slice(0, 4), 10) || now.getFullYear();
   const fromM = parseInt(d.from.slice(5, 7), 10) || now.getMonth() + 1;
-  let saleTotal = 0;
-  for (const s of d.sales) saleTotal += roundVal(d, numOf(s['total']));
+  const split = saleSplit(d);
+  const saleTotal = split.gross;
+  const returnTotal = split.returns;
   const daily = dailyOf(d);
   const payTotal = d.payments.reduce((a, p) => a + roundVal(d, numOf(p['amount']) + numOf(p['waived'])), 0);
   const segSum = (from: number, to: number) => {
@@ -167,6 +192,7 @@ function replaceVars(text: string, d: TemplateData): string {
       .replaceAll('{日}', `${now.getDate()}`)
       .replaceAll('{日期}', today)
       .replaceAll('{出货合计}', fmtMoneyU(saleTotal, d.displayUnit))
+      .replaceAll('{退货合计}', fmtMoneyU(returnTotal, d.displayUnit))
       .replaceAll('{收款合计}', fmtMoneyU(payTotal, d.displayUnit))
       .replaceAll('{期末欠款}', d.debtUnit === 'yuan' ? `${Math.round(d.debtEnd)}` : (d.debtUnit === 'jiao' ? d.debtEnd.toFixed(1) : fmtMoney(d.debtEnd)))
       .replaceAll('{出货笔数}', `${d.sales.length}`)
@@ -406,8 +432,9 @@ function renderComps(cfg: XlsCfg, d: TemplateData): GridCell[][] {
   const now = new Date();
   const today = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日`;
   const rows: GridCell[][] = [];
-  let saleTotal = 0;
-  for (const s of d.sales) saleTotal += roundVal(d, numOf(s['total']));
+  const split = saleSplit(d);
+  const saleTotal = split.gross;
+  const returnTotal = split.returns;
   const payTotal = d.payments.reduce((a, p) => a + roundVal(d, numOf(p['amount']) + numOf(p['waived'])), 0);
   const daily = dailyOf(d);
   for (const c of cfg.comps) {
@@ -423,6 +450,7 @@ function renderComps(cfg: XlsCfg, d: TemplateData): GridCell[][] {
       case 'stats':
         rows.push([
           gridCell(`出货合计\n${fmtMoneyU(saleTotal, d.displayUnit)}`, 'center'),
+          ...(returnTotal < 0 ? [gridCell(`退货合计\n${fmtMoneyU(returnTotal, d.displayUnit)}`, 'center')] : []),
           gridCell(`收款合计\n${fmtMoneyU(payTotal, d.displayUnit)}`, 'center'),
           gridCell(`期末欠款\n${fmtMoneyU(d.debtEnd, d.displayUnit)}`, 'center'),
         ]);

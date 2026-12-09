@@ -59,6 +59,7 @@
         <view class="head-row">
           <text class="idx">{{ i + 1 }}</text>
           <input class="goods-field" :class="{ ph: !row.itemName }" v-model="row.itemName" placeholder="选商品（可输入或选择）" @blur="onItemInput(i)" @input="onItemTyping(i, $event)" />
+          <text class="ret-btn" :class="{ on: isReturnRow(row) }" @click.stop="toggleReturn(i)">{{ isReturnRow(row) ? '退货' : '退' }}</text>
           <text v-if="row.rowId" class="att-btn" @click.stop="showRowAttach(row)"><text class="mi">&#xe3f4;</text></text>
           <text class="del mi" @click="rows.splice(i, 1)">&#xe872;</text>
         </view>
@@ -89,7 +90,7 @@
             <input class="num" type="digit" v-model="row.cost" placeholder="0" />
           </view>
         </view>
-        <view class="amt-line">金额 <text class="amt">¥{{ rowAmount(row) }}</text></view>
+        <view class="amt-line">金额 <text class="amt">{{ rowAmountText(row) }}</text></view>
         <input class="row-note" v-model="row.note" placeholder="行备注（选填）" />
         <!-- 行上移/下移（批次内商品顺序调整；放行底部不挤商品名，保存按数组序重排 sort） -->
         <view class="mv-row">
@@ -106,7 +107,10 @@
       <view class="footer">
         <button class="btn-add" @click="addRow">+ 添加商品</button>
         <button v-if="!isDateRows" class="btn-voucher" @click="pickVoucher">{{ pendingGroups.length > 0 ? `${pendingGroups.length} 张凭证已选` : (pendingPhoto ? '✓ 凭证已选' : '📎 凭证') }}</button>
-        <text class="total">合计 <text class="total-num">¥{{ fmtAmount(total) }}</text></text>
+        <view class="total-wrap">
+          <text class="total">合计 <text class="total-num">¥{{ fmtAmount(grossTotal) }}</text></text>
+          <text v-if="returnTotal < 0" class="total-ret">退货 -¥{{ fmtAmount(-returnTotal) }}</text>
+        </view>
         <button class="btn-submit" :disabled="saving" @click="submit">{{ saving ? '提交中…' : (isDateRows ? '保存该日修改' : (editId ? '保存修改' : '提交出货单')) }}</button>
       </view>
     </view>
@@ -262,10 +266,32 @@ function refreshRounding() {
   rows.value = [...rows.value]; // 浅拷贝触发模板重渲（fmtAmount 读最新本地口径）
 }
 
-const total = computed(() =>
-  rows.value.reduce((s, r) => s + (Number(r.quantity) || 0) * (Number(r.salePrice) || 0), 0),
+// 出货/退货拆分（对齐 App：合计只显示正常出货，退货单列）
+const grossTotal = computed(() =>
+  rows.value.reduce((s, r) => {
+    const q = Number(r.quantity) || 0;
+    return s + (q > 0 ? q * (Number(r.salePrice) || 0) : 0);
+  }, 0),
 );
-const rowAmount = (r: Row) => fmtAmount((Number(r.quantity) || 0) * (Number(r.salePrice) || 0));
+const returnTotal = computed(() =>
+  rows.value.reduce((s, r) => {
+    const q = Number(r.quantity) || 0;
+    return s + (q < 0 ? q * (Number(r.salePrice) || 0) : 0);
+  }, 0),
+);
+/// 退货行（数量为负）：金额显示 -¥9.00
+const isReturnRow = (r: Row) => (Number(r.quantity) || 0) < 0;
+const rowAmountText = (r: Row) => {
+  const v = (Number(r.quantity) || 0) * (Number(r.salePrice) || 0);
+  return `${v < 0 ? '-' : ''}¥${fmtAmount(Math.abs(v))}`;
+};
+/// 退/退货切换（对齐 App 退货按钮）：数量取反；空/0 时默认 -1，方便直接改数量
+function toggleReturn(i: number) {
+  const r = rows.value[i];
+  if (!r) return;
+  const q = Number(r.quantity) || 0;
+  r.quantity = q === 0 ? '-1' : String(-q);
+}
 
 /** 折合计数由商品管理 per 统一决定（不再交易页手填）：per>0 → 数量×per；否则不折合（对齐 App _autoCount） */
 function countQtyOf(r: Row): number | null {
@@ -554,7 +580,7 @@ function fillFromDrafts(list: Array<Record<string, any>>, client = '', draftDate
         row.priceId = pr.id;
         row.unit = pr.unit;
         row.priceLabel = `${pr.unit}（¥${pr.sale_price}·库存${pr.stock ?? 0}）`;
-        row.quantity = qty > 0 ? String(qty) : '1';
+        row.quantity = qty !== 0 ? String(qty) : '1';
         row.salePrice = price > 0 ? String(price) : String(pr.sale_price);
         filled++;
         continue;
@@ -1046,11 +1072,12 @@ async function uploadPendingGroups(savedId: string) {
 async function submit() {
   if (!clientId.value) return uni.showToast({ title: '请选择饭店', icon: 'none' });
   if (!(await ensureNewItems())) return;
-  const valid = rows.value.filter((r) => r.itemId && Number(r.quantity) > 0);
+  const valid = rows.value.filter((r) => r.itemId && Number(r.quantity) !== 0);
   if (valid.length === 0) return uni.showToast({ title: '请填写完整的商品明细', icon: 'none' });
-  // 库存不足软提醒（不拦截，可强交——对齐 App）
+  // 库存不足软提醒（不拦截，可强交——对齐 App；退货行不加库存，跳过）
   const low = valid
     .map((r) => {
+      if (Number(r.quantity) < 0) return '';
       const price = r.prices.find((p) => p.id === r.priceId);
       const stock = price ? Number((price as any).stock || 0) : 0;
       return stock > 0 && Number(r.quantity) > stock ? `${r.itemName}（${r.quantity} > 库存 $stock${r.unit}）` : '';
@@ -1143,7 +1170,7 @@ async function submit() {
     } else {
       const d = await request<{ id: string }>('/sales', 'POST', body);
       savedId = d.id;
-      uni.showToast({ title: `已提交 ¥${fmtAmount(total.value)}`, icon: 'success' });
+      uni.showToast({ title: `已提交 ¥${fmtAmount(grossTotal.value)}${returnTotal.value < 0 ? `（退货 -¥${fmtAmount(-returnTotal.value)}）` : ''}`, icon: 'success' });
       rows.value = [];
       addRow();
     }
@@ -1212,6 +1239,8 @@ async function submit() {
 .sug-name { font-size: 26rpx; color: var(--text-main); }
 .sug-cat { font-size: 22rpx; color: var(--text-sub); }
 .goods-field.ph { color: var(--text-sub); }
+.ret-btn { flex: none; margin-left: 8rpx; padding: 6rpx 12rpx; border-radius: 8rpx; font-size: 22rpx; font-weight: 600; color: var(--text-sub); background: var(--input-bg); }
+.ret-btn.on { color: #fff; background: #f56c6c; }
 .att-btn { color: #409EFF; padding: 6rpx; font-size: 34rpx; }
 /* 行上移/下移（对齐 App IconButton：主色小图标；边界行置灰不可点） */
 .mv { color: var(--primary); font-size: 34rpx; padding: 6rpx; flex-shrink: 0; line-height: 1; }
@@ -1265,8 +1294,10 @@ async function submit() {
 .page { padding-bottom: 220rpx; }
 .btn-add { font-size: 26rpx; padding: 0 16rpx; height: 72rpx; line-height: 72rpx; flex-shrink: 0; }
 .btn-voucher { font-size: 24rpx; background: var(--card-bg); color: var(--primary); border: 1rpx solid var(--primary); border-radius: 12rpx; padding: 0 16rpx; height: 72rpx; line-height: 72rpx; flex-shrink: 0; }
-.total { flex: 1; text-align: right; font-size: 28rpx; }
+.total-wrap { flex: 1; text-align: right; }
+.total { font-size: 28rpx; }
 .total-num { color: #f56c6c; font-weight: bold; font-size: 34rpx; }
+.total-ret { display: block; margin-top: 2rpx; color: #f59e0b; font-size: 20rpx; font-weight: 600; }
 .btn-submit { flex-shrink: 0; background: var(--primary); color: #fff; border-radius: 12rpx; font-size: 30rpx; height: 80rpx; line-height: 80rpx; padding: 0 32rpx; }
 /* 新商品入库弹窗（对齐其他页 mask/sheet 弹层） */
 .mask { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.45); z-index: 100; display: flex; align-items: center; justify-content: center; }

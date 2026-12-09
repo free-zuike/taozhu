@@ -32,11 +32,11 @@
       <view :class="['seg-item', { active: tab === 'payments' }]" @click="switchTab('payments')">收款</view>
     </view>
 
-    <scroll-view scroll-y class="flow" @scroll="onFlowScroll">
+    <scroll-view scroll-y class="flow" :scroll-into-view="scrollTarget" @scroll="onFlowScroll">
     <view v-if="tab === 'sales'">
       <!-- 按日期分组 + 商品明细行平铺（对齐 App：日期头 + 流水行卡片） -->
       <view v-for="g in saleGroups" :key="g.date">
-        <view class="day-bar" :data-date="g.date" @click="openSaleBatch(g.date)">
+        <view class="day-bar" :id="'day-' + g.date" :data-date="g.date" @click="openSaleBatch(g.date)">
           <text class="mi day-ic">&#xe742;</text>
           <text class="day-name">{{ g.week }}</text>
           <text class="day-total">{{ g.count }} 件 · 合计 ¥{{ fmtNum(g.amount) }}</text>
@@ -58,12 +58,12 @@
                 </view>
               </view>
             </view>
-            <text class="amt">¥{{ fmtNum(l.amount) }}</text>
+            <text class="amt">{{ amountText(l.amount) }}</text>
           </view>
           <!-- ③ 进价 · 重量 × 售价（用户定稿：重量带「重量」标签在前，× 连接售价在后；老板看进价） -->
           <view class="line-bottom">
             <text v-if="isAdmin && l.cost_price > 0" class="l2-tx">进价 ¥{{ fmtPrice(l.cost_price) }} · </text>
-            <text v-if="l.quantity !== ''" class="l2-tx">重量{{ l.quantity }}{{ l.unit }} × </text>
+            <text v-if="l.quantity !== ''" class="l2-tx">{{ isRetLine(l) ? '退货' : '重量' }}{{ qtyAbs(l) }}{{ l.unit }} × </text>
             <text class="l2-tx">售价 ¥{{ fmtPrice(l.sale_price || 0) }}</text>
           </view>
         </view>
@@ -182,7 +182,7 @@ import { onWs, offWs } from '../../ws';
 
 import { useThemeVars, utf8ToBase64 } from '../../theme';
 const { tv, patternSrc } = useThemeVars();
-import { ref, computed } from 'vue';
+import { ref, computed, nextTick } from 'vue';
 ;
 ;
 import { request, getToken, getRole } from '../../api';
@@ -198,7 +198,7 @@ const payments = ref<Array<Record<string, any>>>([]);
 // 搜索关键词（按 商品名/店铺名/备注 本地过滤出货+收款——对齐 App 前端行级过滤零网络）
 const searchQ = ref('');
 const saving = ref(false);
-// 月份只由顶部月度卡选择器控制（pickMonth），滚动不再联动改月份（0.17.317 已移除联动）
+// 月份↔列表双向联动（对齐 App）：滚动按视口最顶部日期头切月；选月份滚动到该月第一条
 // 收款账户：服务器同步实体（云端直连读取）
 const accounts = ref<string[]>(['现金', '微信', '支付宝', '银行卡', '转账']);
 const payForm = ref<{
@@ -273,6 +273,8 @@ const selYear = ref(new Date().getFullYear());
 const selMonth = ref(new Date().getMonth() + 1);
 const pad = (n: number) => String(n).padStart(2, '0');
 const monthVal = computed(() => `${selYear.value}-${pad(selMonth.value)}`);
+/// 月份选择后列表滚动目标（scroll-into-view 需要变化才触发，先清空再设置）
+const scrollTarget = ref('');
 // 年月直接选择（对齐对账单 fields=month 原生选择器；不提供未来月，无需钳制）
 function onPickMonth(e: { detail: { value: string } }) {
   const [y, m] = e.detail.value.split('-').map(Number);
@@ -280,6 +282,14 @@ function onPickMonth(e: { detail: { value: string } }) {
     selYear.value = y;
     selMonth.value = m;
     loadMonthly();
+    // 双向联动对齐 App：选月份 → 列表滚到该月第一条（列表仍全量，不按月过滤）
+    const prefix = `${y}-${pad(m)}`;
+    const g = saleGroups.value.find((x) => x.date.startsWith(prefix));
+    if (g) {
+      monthJumpUntil = Date.now() + 600; // 程序化滚动期间忽略滚动联动
+      scrollTarget.value = '';
+      nextTick(() => { scrollTarget.value = `day-${g.date}`; });
+    }
   }
 }
 const clients = ref<Array<{ id: string; name: string; round_unit?: string }>>([]);
@@ -299,6 +309,10 @@ const mBalance = ref(0);
 function fmtNum(n: number): string {
   return fmtAmount(Number(n) || 0);
 }
+/// 退货行（数量为负）：显示「退货 3斤」，金额 -¥9.00（对齐 App）
+const isRetLine = (l: SaleLine) => Number(l.quantity || 0) < 0;
+const qtyAbs = (l: SaleLine) => Math.abs(Number(l.quantity || 0));
+const amountText = (n: number) => `${Number(n) < 0 ? '-' : ''}¥${fmtNum(Math.abs(Number(n) || 0))}`;
 
 // 行级盈亏 = (售价 − 成本) × 数量（对齐 App 盈亏着色：盈绿/亏红/平无色）
 function profitOf(l: SaleLine): number {
@@ -489,7 +503,10 @@ function onEditMethod(e: { detail: { value: number } }) {
 // 月份-交易联动（对齐 App 滚动联动）：列表滚动时按视口内最顶部日期头切统计月份；
 // 节流 120ms + 年月变化才重算（防抖）
 let monthSyncTimer: ReturnType<typeof setTimeout> | null = null;
+/// 月份选择触发的程序化滚动期间，忽略滚动联动（避免途经月份把选中年月改回去）
+let monthJumpUntil = 0;
 function onFlowScroll() {
+  if (Date.now() < monthJumpUntil) return;
   if (monthSyncTimer) return;
   monthSyncTimer = setTimeout(() => {
     monthSyncTimer = null;
@@ -497,7 +514,6 @@ function onFlowScroll() {
   }, 120);
 }
 function syncMonthFromViewport() {
-  // #ifndef H5
   try {
     const q = uni.createSelectorQuery();
     q.selectAll('.day-bar').boundingClientRect((res: any) => {
@@ -520,7 +536,6 @@ function syncMonthFromViewport() {
       }
     }).exec();
   } catch (_) {}
-  // #endif
 }
 
 async function load() {
@@ -592,9 +607,8 @@ function switchTab(t: 'sales' | 'payments') {
   tab.value = t;
 }
 
-// 月份只由顶部月度卡选择器控制（pickMonth），滚动不再联动改月份：
-// 原实现每次滚动都强制切回"最新记账月"并 load() 重拉全列表 → 整页跳动+双向横跳（用户否决）。
-// 列表始终全量显示（注释见 load），滚动保持位置不动。
+// 月份↔列表双向联动（对齐 App）：滚动按视口内最顶部日期头切统计月份；
+// 选择月份用 scroll-into-view 定位到该月第一条。列表始终全量显示（不按月过滤）。
 
 const confirm = (title: string, content: string) =>
   new Promise<boolean>((resolve) => {

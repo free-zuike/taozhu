@@ -68,6 +68,7 @@
           <view class="stat-card"><text class="stat-card-tx">出货合计</text><text class="stat-card-num red">{{ fmtAmount(saleTotal) }}（{{ sales.length }} 笔）</text></view>
           <view class="stat-card"><text class="stat-card-tx">收款合计（实收）</text><text class="stat-card-num green">{{ fmtAmount(payTotal) }}（{{ payments.length }} 笔）</text></view>
         </view>
+        <view v-if="saleReturns < 0" class="stat-card"><text class="stat-card-tx">退货合计</text><text class="stat-card-num orange">-{{ fmtAmount(-saleReturns) }}</text></view>
         <view v-if="waivedTotal > 0" class="stat-card"><text class="stat-card-tx">减免合计（平账）</text><text class="stat-card-num orange">{{ fmtAmount(waivedTotal) }}</text></view>
         <view class="stat-card"><text class="stat-card-tx">期末欠款（累计）</text><text :class="['stat-card-num', debt > 0 ? 'red' : 'green']">{{ stmtFmt(debt) }}</text></view>
         <button class="btn-copy" @click="exportXlsx">导出 Excel（生成文件）</button>
@@ -233,6 +234,8 @@ function cyclePeriod(startDay: number, anchor: Date): [string, string] {
 }
 
 const saleTotal = ref(0);
+/// 退货合计（负值；对齐 App：出货合计只算正数，退货单列）
+const saleReturns = ref(0);
 const payTotal = ref(0);
 
 /// 减免合计（平账）：收款里 waive 部分（对齐 App _waivedTotal）
@@ -341,7 +344,16 @@ async function load() {
     sales.value = (saleItems && saleItems.length > 0) ? saleItems : (results[0].sales || []);
     payments.value = results[1].payments;
     debt.value = Number(results[2].debt || 0);
-    saleTotal.value = sales.value.reduce((s, x) => s + roundAmount(Number((x.amount ?? x.total) || 0)), 0);
+    // 出货/退货拆分：正数行=出货合计，负数量退货=退货合计（欠款/收款口径不变）
+    let gross = 0;
+    let returns = 0;
+    for (const x of sales.value) {
+      const v = roundAmount(Number((x.amount ?? x.total) || 0));
+      if (v < 0) returns += v;
+      else gross += v;
+    }
+    saleTotal.value = gross;
+    saleReturns.value = returns;
     payTotal.value = payments.value.reduce((s, x) => s + roundAmount(Number(x.amount || 0)), 0);
     loaded.value = true;
     appLog('op', `生成对账单：${clientName.value} ${from.value} 至 ${to.value}（出货 ${sales.value.length} 笔 / 收款 ${payments.value.length} 笔）`, 'info');
@@ -362,6 +374,7 @@ function copy() {
     `客户：${clientName.value}`,
     `周期：${from.value} 至 ${to.value}`,
     `出货合计：¥${fmtAmount(saleTotal.value)}（${sales.value.length} 笔）`,
+    ...(saleReturns.value < 0 ? [`退货合计：-¥${fmtAmount(-saleReturns.value)}`] : []),
     `收款合计：¥${fmtAmount(payTotal.value)}（${payments.value.length} 笔）`,
     `期末欠款：¥${fmtAmount(debt.value)}`,
     '—— 出货明细 ——',
@@ -658,12 +671,20 @@ async function share() {
         from: from.value,
         to: to.value,
         debt: debt.value,
+        sale_gross: saleTotal.value,
+        sale_returns: saleReturns.value < 0 ? -saleReturns.value : 0,
         sales: sales.value.map((s) => ({
           date: s.happened_at,
           name: s.client_name || clientName.value,
           items: s.item_name
-            ? `${s.item_name}${s.quantity ?? ''}${s.unit ?? ''}`
-            : ((s.items || []).map((it: Record<string, any>) => `${it.item_name} ×${it.quantity}${it.unit}`).join('、')),
+            ? (() => {
+                const q = Number(s.quantity) || 0;
+                return `${s.item_name} ${q < 0 ? '退货 ' : '×'}${Math.abs(q)}${s.unit ?? ''}`;
+              })()
+            : ((s.items || []).map((it: Record<string, any>) => {
+                const q = Number(it.quantity) || 0;
+                return `${it.item_name} ${q < 0 ? '退货 ' : '×'}${Math.abs(q)}${it.unit}`;
+              }).join('、')),
           amount: Number((s.amount ?? s.total) || 0),
         })),
         payments: payments.value.map((p) => ({
