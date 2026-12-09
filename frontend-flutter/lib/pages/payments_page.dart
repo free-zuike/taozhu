@@ -212,8 +212,10 @@ class _PaymentsPageState extends State<PaymentsPage> {
   }
 
   Future<void> _edit(Map<String, dynamic> p) async {
-    final amountCtrl = TextEditingController(text: '${p['amount']}');
-    final waivedCtrl = TextEditingController(text: '${p['waived'] ?? 0}');
+    final amountCtrl = TextEditingController(
+        text: fmtPrice(((p['amount'] as num?)?.toDouble() ?? 0)));
+    final waivedCtrl = TextEditingController(
+        text: fmtPrice(((p['waived'] as num?)?.toDouble() ?? 0)));
     final dateCtrl = TextEditingController(text: _date('${p['happened_at']}'));
     final noteCtrl = TextEditingController(text: '${p['note'] ?? ''}');
     var method = '${p['method'] ?? ''}';
@@ -400,7 +402,7 @@ class _PaymentsPageState extends State<PaymentsPage> {
                                   if (_selDebt > 0)
                                     TextButton(
                                       onPressed: () => setState(
-                                          () => _amountCtrl.text = _selDebt.toStringAsFixed(2)),
+                                          () => _amountCtrl.text = fmtPrice(_selDebt)),
                                       child: const Text('填入应收', style: TextStyle(fontSize: 12)),
                                     ),
                                 ],

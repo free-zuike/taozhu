@@ -27,6 +27,16 @@ String fmtPrice(num v) {
   return t;
 }
 
+/// 数量/折合数输入框显示：只去掉小数点后多余的 0（3.00→3、3.50→3.5），
+/// **不做舍入**（0.125 仍保留 0.125，避免编辑时悄悄改数量）。
+String fmtNumInput(num v) {
+  var t = v.toString();
+  if (t.contains('.') && !t.contains('e') && !t.contains('E')) {
+    t = t.replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '');
+  }
+  return t;
+}
+
 /// 店铺金额显示精度（欠款/对账单等）：
 /// - 不舍零（stage 为空/none）→ 跟随**全局舍入位数**（0=元/1=角/2=分）；
 ///   round_unit 只是"抹零档位"，不能拿它把不舍零的金额显示成整数。

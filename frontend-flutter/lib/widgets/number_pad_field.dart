@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 
 /// 自定义数字键盘输入组件（防系统输入法误输）：
-/// 外观与 TextField 一致，点击弹出自定义数字键盘（0-9 + 小数点 + 退格 + 确定），
-/// 只允许输入数字与小数点（最多一个小数点），杜绝字母/符号误输入。
+/// 外观与 TextField 一致，点击弹出自定义数字键盘（0-9 + 小数点 + 退格 + 确定；
+/// 可选 "-" 键切换正负，用于出货数量：负=退货、正=出货）。
 class NumberPadField extends StatelessWidget {
   const NumberPadField({
     super.key,
@@ -13,6 +13,7 @@ class NumberPadField extends StatelessWidget {
     this.style,
     this.onChanged,
     this.allowDecimal = true,
+    this.allowNegative = false,
     this.maxLength,
     this.decoration,
   });
@@ -25,6 +26,8 @@ class NumberPadField extends StatelessWidget {
   final ValueChanged<String>? onChanged;
   /// 是否允许小数点（金额/数量/单价=true；整数如卡号/份数=false）
   final bool allowDecimal;
+  /// 是否允许负数（出货数量：负=退货；默认正数=出货，键盘"-"键切换符号）
+  final bool allowNegative;
   /// 最大字符数（含小数点），超长忽略输入
   final int? maxLength;
   final String? helperText;
@@ -42,6 +45,7 @@ class NumberPadField extends StatelessWidget {
       builder: (ctx) => _NumberPadSheet(
         controller: controller,
         allowDecimal: allowDecimal,
+        allowNegative: allowNegative,
         maxLength: maxLength,
         onChanged: onChanged,
       ),
@@ -73,12 +77,14 @@ class _NumberPadSheet extends StatefulWidget {
   const _NumberPadSheet({
     required this.controller,
     required this.allowDecimal,
+    required this.allowNegative,
     this.maxLength,
     this.onChanged,
   });
 
   final TextEditingController controller;
   final bool allowDecimal;
+  final bool allowNegative;
   final int? maxLength;
   /// 确定写入时回调（TextField readOnly 不触发原生 onChanged，须在弹层写入后手动回调）
   final ValueChanged<String>? onChanged;
@@ -112,6 +118,16 @@ class _NumberPadSheetState extends State<_NumberPadSheet> {
   void _backspace() {
     if (_buf.text.isEmpty) return;
     setState(() => _buf.text = _buf.text.substring(0, _buf.text.length - 1));
+  }
+
+  /// "-"键：切换正负号（默认正数=出货；负=退货）。再按一次取消负数。
+  void _toggleSign() {
+    if (!widget.allowNegative) return;
+    setState(() {
+      _buf.text = _buf.text.startsWith('-')
+          ? _buf.text.substring(1)
+          : '-${_buf.text}';
+    });
   }
 
   Widget _key(BuildContext context, String label, {VoidCallback? onTap}) {
@@ -150,6 +166,7 @@ class _NumberPadSheetState extends State<_NumberPadSheet> {
       [for (final d in ['4', '5', '6']) _key(context, d, onTap: () => _input(d))],
       [for (final d in ['7', '8', '9']) _key(context, d, onTap: () => _input(d))],
       [
+        if (widget.allowNegative) _key(context, '-', onTap: _toggleSign),
         if (widget.allowDecimal) _key(context, '.', onTap: () => _input('.')),
         _key(context, '0', onTap: () => _input('0')),
         _key(context, '⌫', onTap: _backspace),

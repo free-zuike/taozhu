@@ -86,6 +86,9 @@ class _SalePageState extends State<SalePage> {
   /// 商品输入联想：当前联想行 + 候选（输入包含匹配，最多 6 条；点击选择后清空）
   _Row? _suggestFor;
   List<_ItemOption> _suggests = [];
+  /// 点输入框外部后延迟收起联想列表：手指按下候选时取消，避免"按住稍久/列表随键盘移动"
+  /// 导致候选先消失、点击落空（用户反馈自动匹配商品点不上）
+  Timer? _suggestClearTimer;
   // 商品下拉菜单项缓存：行组件不再每次 build 重建 items（目录大时明显降卡顿）
   List<DropdownMenuItem<String>> _itemMenus = [];
   String? _clientId;
@@ -136,6 +139,7 @@ class _SalePageState extends State<SalePage> {
 
   @override
   void dispose() {
+    _suggestClearTimer?.cancel();
     _dateCtrl.dispose();
     _noteCtrl.dispose();
     for (final r in _rows) {
@@ -437,9 +441,9 @@ class _SalePageState extends State<SalePage> {
           ..noteCtrl.text = '${it['note'] ?? ''}'
           ..nameCtrl.text = '${it['item_name'] ?? localName['${it['id'] ?? ''}'] ?? opt?.name ?? ''}'
           ..unitCtrl.text = unit
-          ..qtyCtrl.text = qty.abs().toString()
-          ..saleCtrl.text = sp.toString()
-          ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? '${(it['cost_price'] as num?)?.toDouble()}' : '');
+          ..qtyCtrl.text = qty == 0 ? '' : fmtNumInput(qty)
+          ..saleCtrl.text = fmtPrice(sp)
+          ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? fmtPrice((it['cost_price'] as num).toDouble()) : '');
         _rowSaleId['${it['id'] ?? ''}'] = _saleId;
       }
       if (_rows.isEmpty) _rows.add(_newRow());
@@ -526,9 +530,9 @@ class _SalePageState extends State<SalePage> {
           ..noteCtrl.text = '${it['note'] ?? ''}'
           ..nameCtrl.text = '${it['item_name'] ?? localName[rowId] ?? opt?.name ?? ''}'
           ..unitCtrl.text = unit
-          ..qtyCtrl.text = qty.abs().toString()
-          ..saleCtrl.text = sp.toString()
-          ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? '${(it['cost_price'] as num?)?.toDouble()}' : '');
+          ..qtyCtrl.text = qty == 0 ? '' : fmtNumInput(qty)
+          ..saleCtrl.text = fmtPrice(sp)
+          ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? fmtPrice((it['cost_price'] as num).toDouble()) : '');
       }
       if (_rows.isEmpty) _rows.add(_newRow());
       if (skipped > 0) toast(context, '该日 $skipped 条商品已删除或价格停用，保存后将移除');
@@ -544,7 +548,7 @@ class _SalePageState extends State<SalePage> {
       row.priceId = price['id'] as String?;
       row.unitCtrl.text = '${price['unit'] ?? ''}';
       row.salePrice = (price['sale_price'] as num?)?.toDouble() ?? 0;
-      row.saleCtrl.text = row.salePrice > 0 ? row.salePrice.toStringAsFixed(2) : '';
+      row.saleCtrl.text = row.salePrice > 0 ? fmtPrice(row.salePrice) : '';
     }
     unawaited(_applyCostByOrder(row, item));
   }
@@ -613,7 +617,7 @@ class _SalePageState extends State<SalePage> {
       for (final src in await _costOrder()) {
         final v = await _costFrom(row, item, src);
         if (v > 0) {
-          row.costCtrl.text = v.toStringAsFixed(2);
+          row.costCtrl.text = fmtPrice(v);
           if (mounted) setState(() {});
           return;
         }
@@ -740,7 +744,7 @@ class _SalePageState extends State<SalePage> {
       row.priceId = pr?['id'] as String?;
       row.unitCtrl.text = targetUnit;
       row.salePrice = sp;
-      row.saleCtrl.text = sp.toStringAsFixed(2);
+      row.saleCtrl.text = fmtPrice(sp);
       return true;
     } catch (_) {
       return false;
@@ -783,7 +787,7 @@ class _SalePageState extends State<SalePage> {
           row.priceId = pr?['id'] as String?;
           row.unitCtrl.text = unit;
           row.salePrice = sp;
-          row.saleCtrl.text = sp.toStringAsFixed(2);
+          row.saleCtrl.text = fmtPrice(sp);
           unawaited(_applyCostByOrder(row, item));
           return;
         }
@@ -848,7 +852,7 @@ class _SalePageState extends State<SalePage> {
       // 行已有售价（识别/手填）不覆盖：改单位只换价格组合 id，单价保留原值（手写识别场景）
       if (row.salePrice <= 0 && row.saleCtrl.text.trim().isEmpty) {
         row.salePrice = (price['sale_price'] as num?)?.toDouble() ?? 0;
-        row.saleCtrl.text = row.salePrice > 0 ? row.salePrice.toStringAsFixed(2) : '';
+        row.saleCtrl.text = row.salePrice > 0 ? fmtPrice(row.salePrice) : '';
       }
       unawaited(_applyCostByOrder(row, item!));
     } else {
@@ -1304,9 +1308,9 @@ class _SalePageState extends State<SalePage> {
           row.salePrice = price > 0 ? price : (pr!['sale_price'] as num).toDouble();
           row.nameCtrl.text = match.name; // 识别命中商品库：名称也回填（否则输入框空白）
           row.unitCtrl.text = '${pr!['unit'] ?? unit}'; // 单位按商品管理（手写识别单位不可信，仅无商品库单位时兜底）
-          row.qtyCtrl.text = qty.abs().toString();
+          row.qtyCtrl.text = qty == 0 ? '' : fmtNumInput(qty);
           if (price <= 0) recentNeeded.add(row); // 识别无价：待店铺最近价覆盖
-          row.saleCtrl.text = (price > 0 ? price : (pr!['sale_price'] as num).toDouble()).toStringAsFixed(2);
+          row.saleCtrl.text = fmtPrice(price > 0 ? price : (pr!['sale_price'] as num).toDouble());
         } else {
           // 识别出但商品库没有：名称/单位/数量/单价照填（提交时老板自动入库/店员提示添加）
           unmatched++;
@@ -1315,8 +1319,8 @@ class _SalePageState extends State<SalePage> {
           row.quantity = qty;
           row.isReturn = qty < 0;
           row.salePrice = price;
-          row.qtyCtrl.text = qty.abs().toString();
-          row.saleCtrl.text = price.toStringAsFixed(2);
+          row.qtyCtrl.text = qty == 0 ? '' : fmtNumInput(qty);
+          row.saleCtrl.text = fmtPrice(price);
         }
         filled++;
       });
@@ -1362,7 +1366,7 @@ class _SalePageState extends State<SalePage> {
             : double.tryParse('${mine.first['sale_price']}') ?? 0;
         if (sp > 0) {
           row.salePrice = sp;
-          row.saleCtrl.text = sp.toStringAsFixed(2);
+          row.saleCtrl.text = fmtPrice(sp);
           changed = true;
         }
       }
@@ -1932,9 +1936,9 @@ double _fifoCost(
             ..happenedAt = '${it['happened_at'] ?? ''}'
             ..nameCtrl.text = '${it['item_name'] ?? opt?.name ?? ''}'
             ..unitCtrl.text = unit
-            ..qtyCtrl.text = qty.abs().toString()
-            ..saleCtrl.text = sp.toStringAsFixed(2)
-            ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? '${(it['cost_price'] as num?)?.toDouble()}' : '';
+            ..qtyCtrl.text = qty == 0 ? '' : fmtNumInput(qty)
+            ..saleCtrl.text = fmtPrice(sp)
+            ..costCtrl.text = ((it['cost_price'] as num?)?.toDouble() ?? 0) > 0 ? fmtPrice((it['cost_price'] as num).toDouble()) : '';
           _rows.add(row);
         }
         if (_rows.isEmpty) _rows.add(_newRow());
@@ -2262,8 +2266,10 @@ double _fifoCost(
                   decoration: _fieldDec(label: '商品名称（可输入或选择）'),
                   onChanged: (v) => _onNameChanged(row, v),
                   onTapOutside: (_) {
-                    // 延迟清空：候选 onTap（抬起）在此回调之后触发，立即清空会让点击不填入
-                    Future.delayed(const Duration(milliseconds: 150), () {
+                    // 延迟清空：候选 onTap（抬起）在此回调之后触发；候选按下时还会取消定时器，
+                    // 避免手指按得稍久（>150ms）候选先消失导致点击落空
+                    _suggestClearTimer?.cancel();
+                    _suggestClearTimer = Timer(const Duration(milliseconds: 250), () {
                       if (mounted && _suggestFor == row) {
                         setState(() {
                           _suggestFor = null;
@@ -2282,6 +2288,10 @@ double _fifoCost(
                   onPressed: () => setState(() {
                     row.isReturn = !row.isReturn;
                     row.quantity = -row.quantity;
+                    // 输入框同步符号（键盘 "-" 键/再点退货都能看到当前状态）
+                    row.qtyCtrl.text = row.quantity == 0
+                        ? (row.isReturn ? '-' : '')
+                        : fmtNumInput(row.quantity);
                   }),
                   style: TextButton.styleFrom(
                     minimumSize: const Size(0, 30),
@@ -2331,34 +2341,39 @@ double _fifoCost(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     for (var si = 0; si < _suggests.length; si++)
-                      InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () async {
-                          final opt = _suggests[si]; // 先取局部引用：onTapOutside 延迟清空前仍有效
-                          setState(() {
-                            _suggestFor = null;
-                            _suggests = const [];
-                          });
-                          // 选中商品带出「当前店铺最近成交价」→ 等级价 → 商品库默认
-                          //（此前走 _selectItem 直接取商品库固定价：识别错商品后改选价格不对）
-                          await _selectItemRecent(row, opt);
-                          if (mounted) setState(() {}); // 价格/合计刷新（异步读最近价）
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                          child: Row(children: [
-                            Icon(Icons.inventory_2_outlined, size: 14, color: c.primary.withOpacity(0.8)),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(_suggests[si].name,
-                                  style: TextStyle(fontSize: 13, color: c.textMain),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
-                            ),
-                            if (_suggests[si].category.isNotEmpty)
-                              Text(_suggests[si].category,
-                                  style: TextStyle(fontSize: 11, color: c.textSub)),
-                          ]),
+                      Listener(
+                        // 手指按下候选即取消"点外部收起"定时器：稍慢的点击/键盘收起导致布局移动时
+                        // 候选不会先消失，onTap 能正常选中（用户"自动匹配的商品点不上"根因）
+                        onPointerDown: (_) => _suggestClearTimer?.cancel(),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () async {
+                            final opt = _suggests[si]; // 先取局部引用：onTapOutside 延迟清空前仍有效
+                            setState(() {
+                              _suggestFor = null;
+                              _suggests = const [];
+                            });
+                            // 选中商品带出「当前店铺最近成交价」→ 等级价 → 商品库默认
+                            //（此前走 _selectItem 直接取商品库固定价：识别错商品后改选价格不对）
+                            await _selectItemRecent(row, opt);
+                            if (mounted) setState(() {}); // 价格/合计刷新（异步读最近价）
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                            child: Row(children: [
+                              Icon(Icons.inventory_2_outlined, size: 14, color: c.primary.withOpacity(0.8)),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(_suggests[si].name,
+                                    style: TextStyle(fontSize: 13, color: c.textMain),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis),
+                              ),
+                              if (_suggests[si].category.isNotEmpty)
+                                Text(_suggests[si].category,
+                                    style: TextStyle(fontSize: 11, color: c.textSub)),
+                            ]),
+                          ),
                         ),
                       ),
                   ],
@@ -2435,10 +2450,15 @@ double _fifoCost(
                 child: NumberPadField(
                   controller: row.qtyCtrl,
                   style: txtStyle,
-                  decoration: _fieldDec(label: '数量'),
+                  decoration: _fieldDec(label: '数量（负数=退货）'),
+                  allowNegative: true,
                   onChanged: (v) {
+                    // 符号以输入为准：负=退货（库存加回/欠款减少），正=出货；默认正数
                     final q = double.tryParse(v) ?? 0;
-                    setState(() => row.quantity = row.isReturn ? -q.abs() : q.abs());
+                    setState(() {
+                      row.quantity = q;
+                      row.isReturn = q < 0;
+                    });
                   },
                 ),
               ),
@@ -2447,8 +2467,23 @@ double _fifoCost(
                 child: NumberPadField(
                   controller: row.saleCtrl,
                   style: txtStyle,
-                  decoration: _fieldDec(label: '售价（可直接改）'),
-                  onChanged: (v) => setState(() => row.salePrice = double.tryParse(v) ?? 0),
+                  decoration: _fieldDec(label: '售价（负数=退货）'),
+                  allowNegative: true,
+                  onChanged: (v) {
+                    final p = double.tryParse(v) ?? 0;
+                    setState(() {
+                      // 售价输负号=把这行标记为退货（数量转负、售价按绝对值）；
+                      // 正数价格不强行取消退货（否则打开键盘点确定会把退货变回出货）
+                      if (p < 0) {
+                        row.isReturn = true;
+                        final q = row.quantity.abs();
+                        row.quantity = q == 0 ? 0 : -q;
+                        row.qtyCtrl.text = row.quantity == 0 ? '-' : fmtNumInput(row.quantity);
+                        row.saleCtrl.text = fmtPrice(p.abs());
+                      }
+                      row.salePrice = p.abs();
+                    });
+                  },
                 ),
               ),
             ],

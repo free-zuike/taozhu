@@ -5,6 +5,7 @@ import '../local_db.dart';
 import '../log.dart';
 import '../sync_service.dart';
 import '../theme.dart';
+import '../utils/money.dart';
 import '../widgets/number_pad_field.dart';
 import '../widgets/date_field.dart';
 import 'attachment_viewer.dart';
@@ -43,17 +44,17 @@ Future<Map<String, dynamic>?> editSaleLine(
   /// 退货行（数量为负）：数量输入框显示绝对值，保存时按开关还原符号。
   /// 此前输入框直接放 "-3" 且校验要求 >0 → 只改退货价格也提示"请输入有效的数量"。
   var isReturn = qtyOrig < 0;
-  final qtyCtrl = TextEditingController(text: _fmtNum(qtyOrig.abs()));
+  final qtyCtrl = TextEditingController(text: fmtNumInput(qtyOrig.abs()));
   final unitCtrl = TextEditingController(text: '${line['unit'] ?? ''}');
   final salePrice = (line['sale_price'] as num?)?.toDouble() ?? 0;
   final origCost = (line['cost_price'] as num?)?.toDouble() ?? 0;
   final origCountQty = (line['count_qty'] as num?)?.toDouble();
   final countCtrl = TextEditingController(
-      text: origCountQty != null && origCountQty != 0 ? _fmtNum(origCountQty.abs()) : '');
+      text: origCountQty != null && origCountQty != 0 ? fmtNumInput(origCountQty.abs()) : '');
   final priceCtrl = TextEditingController(
-      text: salePrice > 0 ? salePrice.toString() : '');
+      text: salePrice > 0 ? fmtPrice(salePrice) : '');
   final costCtrl = TextEditingController(
-      text: origCost > 0 ? origCost.toString() : '');
+      text: origCost > 0 ? fmtPrice(origCost) : '');
   final happenedAt = '${line['happened_at'] ?? ''}';
   final dateCtrl = TextEditingController(
       text: happenedAt.length >= 10 ? happenedAt.substring(0, 10) : '');
@@ -386,6 +387,3 @@ Future<Map<String, dynamic>?> editSaleLine(
     return null;
   }
 }
-
-/// 数量显示：整数不带 ".0"（12.0 → 12），小数原样（12.5）
-String _fmtNum(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();

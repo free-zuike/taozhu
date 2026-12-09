@@ -375,8 +375,8 @@ class _PurchasePageState extends State<PurchasePage> {
           ..expiryDate = '${it['expiry_date'] ?? ''}'
           ..nameCtrl.text = '${it['item_name'] ?? localName['${it['id'] ?? ''}'] ?? match?['name'] ?? ''}'
           ..unitCtrl.text = unit
-          ..qtyCtrl.text = qty.toString()
-          ..priceCtrl.text = pp.toStringAsFixed(2));
+          ..qtyCtrl.text = fmtNumInput(qty)
+          ..priceCtrl.text = fmtPrice(pp));
         _rowPurchaseId['${it['id'] ?? ''}'] = _purchaseId;
       }
       if (_rows.isEmpty) _rows.add(_newPRow());
@@ -466,8 +466,8 @@ class _PurchasePageState extends State<PurchasePage> {
           ..expiryDate = '${it['expiry_date'] ?? ''}'
           ..nameCtrl.text = '${it['item_name'] ?? localName[rowId] ?? match?['name'] ?? ''}'
           ..unitCtrl.text = unit
-          ..qtyCtrl.text = qty.toString()
-          ..priceCtrl.text = pp.toStringAsFixed(2));
+          ..qtyCtrl.text = fmtNumInput(qty)
+          ..priceCtrl.text = fmtPrice(pp));
       }
       if (_rows.isEmpty) _rows.add(_newPRow());
       if (skipped > 0) toast(context, '该日 $skipped 条商品已删除或价格停用，保存后将移除');
@@ -484,7 +484,7 @@ class _PurchasePageState extends State<PurchasePage> {
       row.priceId = price['id'] as String?;
       row.unitCtrl.text = '${price['unit'] ?? ''}';
       row.purchasePrice = (price['purchase_price'] as num?)?.toDouble() ?? 0;
-      row.priceCtrl.text = row.purchasePrice > 0 ? row.purchasePrice.toStringAsFixed(2) : '';
+      row.priceCtrl.text = row.purchasePrice > 0 ? fmtPrice(row.purchasePrice) : '';
     }
   }
 
@@ -559,7 +559,7 @@ class _PurchasePageState extends State<PurchasePage> {
       // 行已有进价（识别/手填）不覆盖：改单位只换价格组合 id，进价保留原值（手写识别场景）
       if (row.purchasePrice <= 0 && row.priceCtrl.text.trim().isEmpty) {
         row.purchasePrice = (price['purchase_price'] as num?)?.toDouble() ?? 0;
-        row.priceCtrl.text = row.purchasePrice > 0 ? row.purchasePrice.toStringAsFixed(2) : '';
+        row.priceCtrl.text = row.purchasePrice > 0 ? fmtPrice(row.purchasePrice) : '';
       }
     } else {
       row.priceId = null; // 自定义单位：进价手动填
@@ -906,9 +906,9 @@ class _PurchasePageState extends State<PurchasePage> {
           row.purchasePrice = price > 0 ? price : (pr!['purchase_price'] as num).toDouble();
           row.nameCtrl.text = '${match['name']}'; // 识别命中商品库：名称也回填（否则输入框空白）
           row.unitCtrl.text = '${pr!['unit'] ?? unit}'; // 单位按商品管理（手写识别单位不可信，仅无商品库单位时兜底）
-          row.qtyCtrl.text = qty.toString();
+          row.qtyCtrl.text = fmtNumInput(qty);
           if (price <= 0) recentNeeded.add(row); // 识别无价：待店铺最近进价覆盖
-          row.priceCtrl.text = (price > 0 ? price : (pr!['purchase_price'] as num).toDouble()).toStringAsFixed(2);
+          row.priceCtrl.text = fmtPrice(price > 0 ? price : (pr!['purchase_price'] as num).toDouble());
         } else {
           // 识别出但商品库没有：名称/单位/数量/单价照填（提交时老板自动入库/店员提示添加）
           unmatched++;
@@ -916,8 +916,8 @@ class _PurchasePageState extends State<PurchasePage> {
           row.unitCtrl.text = unit;
           row.quantity = qty;
           row.purchasePrice = price;
-          row.qtyCtrl.text = qty.toString();
-          row.priceCtrl.text = price.toStringAsFixed(2);
+          row.qtyCtrl.text = fmtNumInput(qty);
+          row.priceCtrl.text = fmtPrice(price);
         }
         filled++;
       });
@@ -949,7 +949,7 @@ class _PurchasePageState extends State<PurchasePage> {
             : double.tryParse('${mine.first['purchase_price']}') ?? 0;
         if (pp > 0) {
           row.purchasePrice = pp;
-          row.priceCtrl.text = pp.toStringAsFixed(2);
+          row.priceCtrl.text = fmtPrice(pp);
           changed = true;
         }
       }
@@ -1341,8 +1341,8 @@ class _PurchasePageState extends State<PurchasePage> {
             ..happenedAt = '${it['happened_at'] ?? ''}'
             ..nameCtrl.text = '${it['item_name'] ?? match?['name'] ?? ''}'
             ..unitCtrl.text = unit
-            ..qtyCtrl.text = qty.toString()
-            ..priceCtrl.text = pp.toStringAsFixed(2);
+            ..qtyCtrl.text = fmtNumInput(qty)
+            ..priceCtrl.text = fmtPrice(pp);
           _rows.add(row);
         }
         if (_rows.isEmpty) _rows.add(_newPRow());

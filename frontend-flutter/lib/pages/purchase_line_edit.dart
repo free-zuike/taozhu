@@ -4,6 +4,7 @@ import '../api.dart';
 import '../local_db.dart';
 import '../sync_service.dart';
 import '../theme.dart';
+import '../utils/money.dart';
 import '../widgets/number_pad_field.dart';
 import '../widgets/date_field.dart';
 import 'attachment_viewer.dart';
@@ -19,14 +20,15 @@ Future<Map<String, dynamic>?> editPurchaseLine(
   final itemId = '${line['id'] ?? ''}';
   if (itemId.isEmpty) return null; // 无明细 id 不在此编辑，调用方回退整单编辑
 
-  final qtyCtrl = TextEditingController(text: '${line['quantity'] ?? ''}');
+  final qtyCtrl = TextEditingController(
+      text: (line['quantity'] == null || '${line['quantity']}'.isEmpty) ? '' : fmtNumInput(double.tryParse('${line['quantity']}') ?? 0));
   final unitCtrl = TextEditingController(text: '${line['unit'] ?? ''}');
   final pp = (line['purchase_price'] as num?)?.toDouble() ?? 0;
   final origCountQty = (line['count_qty'] as num?)?.toDouble();
   final countCtrl = TextEditingController(
-      text: origCountQty != null && origCountQty > 0 ? origCountQty.toString() : '');
+      text: origCountQty != null && origCountQty > 0 ? fmtNumInput(origCountQty) : '');
   final priceCtrl = TextEditingController(
-      text: pp > 0 ? pp.toString() : '');
+      text: pp > 0 ? fmtPrice(pp) : '');
   final happenedAt = '${line['happened_at'] ?? ''}';
   final dateCtrl = TextEditingController(
       text: happenedAt.length >= 10 ? happenedAt.substring(0, 10) : '');

@@ -1199,7 +1199,8 @@ class _LedgerPageState extends State<LedgerPage> {
   }
 
   Future<void> _editPayment(Map<String, dynamic> p) async {
-    final amountCtrl = TextEditingController(text: '${p['amount']}');
+    final amountCtrl = TextEditingController(
+        text: fmtPrice(((p['amount'] as num?)?.toDouble() ?? 0)));
     final dateCtrl = TextEditingController(text: _date(p['happened_at']));
     final noteCtrl = TextEditingController(text: '${p['note'] ?? ''}');
     var method = '${p['method'] ?? ''}';
