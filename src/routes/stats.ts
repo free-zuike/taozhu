@@ -299,10 +299,15 @@ statsRouter.get('/categories', async (c) => {
 
 // GET /stats/years — 有数据的年份列表（出货/进货/收款并集，升序）+ 最早记账日期（记账天数用）
 statsRouter.get('/years', async (c) => {
+  const clientId = c.req.query('client_id')?.trim();
   const core = await loadDerivedCore(c.env.DB);
+  // 指定店铺：只取该店出货/收款（进货无店铺维度，不参与）；缺省=全部历史
+  const rows = clientId
+    ? [...core.saleItems.filter((x) => x.client_id === clientId), ...core.payments.filter((x) => x.client_id === clientId)]
+    : [...core.saleItems, ...core.purchaseItems, ...core.payments];
   const yearSet = new Set<string>();
   let first = '';
-  for (const x of [...core.saleItems, ...core.purchaseItems, ...core.payments]) {
+  for (const x of rows) {
     const h = x.happened_at ?? '';
     if (!h) continue;
     yearSet.add(h.slice(0, 4));

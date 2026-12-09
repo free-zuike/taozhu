@@ -1943,12 +1943,19 @@ class _StatementPageState extends State<StatementPage> {
       'from': _fromCtrl.text.trim(),
       'to': _toCtrl.text.trim(),
       'debt': _debtEnd,
+      // 出货合计/退货合计（分享页按此展示；旧版本分享页不认这两个字段则回退明细净额）
+      'sale_gross': _saleTotal,
+      'sale_returns': _returnTotal < 0 ? -_returnTotal : 0,
       'sales': _sales.map((s) {
         final items = (s['items'] as List? ?? []).cast<Map<String, dynamic>>();
         return {
           'date': _date(s['happened_at']),
           'name': s['client_name'] ?? clientName,
-          'items': items.map((it) => '${it['item_name']} ×${it['quantity']}${it['unit']}').join('、'),
+          'items': items.map((it) {
+            final q = (it['quantity'] as num?)?.toDouble() ?? 0;
+            final qText = q == q.roundToDouble() ? '${q.abs().toInt()}' : '${q.abs()}';
+            return '${it['item_name']} ${q < 0 ? '退货 ' : '×'}$qText${it['unit']}';
+          }).join('、'),
           'amount': s['total'],
         };
       }).toList(),
@@ -2141,6 +2148,10 @@ class _StatementPageState extends State<StatementPage> {
                 Expanded(child: _statCard('收款合计（实收）', '${fmtMoney(_payTotal)}', c.success)),
               ],
             ),
+            if (_returnTotal < 0) ...[
+              const SizedBox(height: 12),
+              _statCard('退货合计', '-${fmtMoney(-_returnTotal)}', c.warning),
+            ],
             if (_waivedTotal > 0) ...[
               const SizedBox(height: 12),
               _statCard('减免合计（平账）', '${fmtMoney(_waivedTotal)}', c.warning),

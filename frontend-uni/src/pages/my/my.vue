@@ -262,8 +262,11 @@ async function loadBackupStatus() {
 async function loadStats() {
   if (!isAdmin.value) return;
   try {
-    // 记账天数：最早一笔记账（出货/进货/收款并集）到今天；店铺结余/本店交易：当前店铺全区间毛利+商品行数
-    const y = await request<{ years: number[]; first_date?: string }>('/stats/years', 'GET').catch(() => null);
+    // 当前店铺（交易页选择）：记账天数只算该店出货/收款最早一笔记账（对齐 App；
+    // 此前用 /stats/years 全局最早日期，进货/其他店铺会把天数算大）
+    const cid = (uni.getStorageSync('taozhu_cur_client') as string) || '';
+    const yq = cid ? `?client_id=${cid}` : '';
+    const y = await request<{ years: number[]; first_date?: string }>(`/stats/years${yq}`, 'GET').catch(() => null);
     const first = y?.first_date || '';
     if (!first) {
       stats.value = { bookDays: 0, clientCount: 0, balance: 0 };
@@ -273,7 +276,6 @@ async function loadStats() {
     const fd = new Date(first.replace(/-/g, '/'));
     const days = Math.max(1, Math.floor((now.getTime() - fd.getTime()) / 86400000) + 1);
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const cid = (uni.getStorageSync('taozhu_cur_client') as string) || '';
     const cq = cid ? `&client_id=${cid}` : '';
     const sum = await request<Record<string, any>>(`/stats/summary?start=${first}&end=${today}${cq}`, 'GET').catch(() => null);
     stats.value = {

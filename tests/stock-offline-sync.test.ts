@@ -309,6 +309,42 @@ describe('库存操作离线推送（sync push）', () => {
     expect(gone?.n ?? 0).toBe(0);
   });
 
+  it('退货改回出货：先删退货批再消耗，新出货不会挂到已删除的退货批上', async () => {
+    const item = await call(env, 'POST', '/api/v1/items', token, {
+      name: '青菜', prices: [{ unit: '斤', purchase_price: 2, sale_price: 3 }],
+    });
+    const itemId = ((await item.json()) as { id: string }).id;
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ id: string; prices: Array<{ id: string }> }>;
+    };
+    const priceId = items.items.find((x) => x.id === itemId)!.prices[0].id;
+    // 进货只有 2 斤：退货 3 斤的批次会排在后面，改回出货 4 斤时旧实现会消耗到即将删除的退货批
+    expect((await call(env, 'POST', '/api/v1/purchases', token, {
+      happened_at: '2026-09-01', items: [{ price_id: priceId, quantity: 2, purchase_price: 2 }],
+    })).status).toBe(201);
+    await call(env, 'POST', '/api/v1/clients', token, { name: '改单客户' });
+    const clients = (await (await call(env, 'GET', '/api/v1/clients', token)).json()) as {
+      clients: Array<{ id: string; name: string }>;
+    };
+    const clientId = clients.clients.find((c) => c.name === '改单客户')!.id;
+    const created = await call(env, 'POST', '/api/v1/sales', token, {
+      client_id: clientId, happened_at: '2026-09-02',
+      items: [{ price_id: priceId, quantity: -3, sale_price: 3 }],
+    });
+    const order = (await created.json()) as { id: string };
+    const row = await env.DB.prepare('SELECT id FROM sale_items WHERE sale_id = ?')
+      .bind(order.id).first<{ id: string }>();
+    const patched = await call(env, 'PATCH', `/api/v1/sales/items/${row!.id}`, token, { quantity: 4, sale_price: 3 });
+    expect(patched.status).toBe(200);
+    const dangling = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM sale_batch_uses WHERE sale_item_id = ? AND batch_id = ?',
+    ).bind(row!.id, row!.id).first<{ n: number }>();
+    expect(dangling?.n ?? 0).toBe(0); // 旧退货批已删除，不能再被新出货占用
+    const retBatch = await env.DB.prepare('SELECT COUNT(*) AS n FROM stock_batches WHERE batch_id = ?')
+      .bind(row!.id).first<{ n: number }>();
+    expect(retBatch?.n ?? 0).toBe(0);
+  });
+
   it('退货：负数量出货行 → 建退货批次/库存加回/金额为负；删除退货撤销', async () => {
     const { itemId, unit } = await seedBatch(env, token); // 进货 10 斤 @2
     const ts = (s: number) => new Date(Date.now() + s * 1000).toISOString();

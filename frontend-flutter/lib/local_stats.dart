@@ -244,20 +244,24 @@ Future<Map<String, dynamic>> localClientStats(String start, String end) async {
     a['all_paid'] = (a['all_paid'] ?? 0) + Money.round(amt);
     if (h.compareTo(start) >= 0 && h.compareTo(end) <= 0) a['paid_total'] = (a['paid_total'] ?? 0) + Money.round(amt);
   }
-  final list = agg.entries.map((e) => <String, dynamic>{
-    'id': e.key, 'name': nameOf[e.key] ?? '',
-    'sales_total': _r(e.value['sales_total'] ?? 0), 'paid_total': _r(e.value['paid_total'] ?? 0),
-    'gross_profit': _r(e.value['gross_profit'] ?? 0),
-    'debt': _r((e.value['all_sales'] ?? 0) - (e.value['all_paid'] ?? 0)),
-  }).toList()..sort((a, b) => ((b['sales_total'] as num) - (a['sales_total'] as num)).toInt());
+  final list = agg.entries
+      // 已删店铺/脏行（client_id 查不到名称）不展示：否则「按店结账」出现空名/全 0 行
+      .where((e) => (nameOf[e.key] ?? '').isNotEmpty)
+      .map((e) => <String, dynamic>{
+        'id': e.key, 'name': nameOf[e.key] ?? '',
+        'sales_total': _r(e.value['sales_total'] ?? 0), 'paid_total': _r(e.value['paid_total'] ?? 0),
+        'gross_profit': _r(e.value['gross_profit'] ?? 0),
+        'debt': _r((e.value['all_sales'] ?? 0) - (e.value['all_paid'] ?? 0)),
+      }).toList()..sort((a, b) => ((b['sales_total'] as num) - (a['sales_total'] as num)).toInt());
   return {'clients': list};
 }
 
-/// 有数据年份（与 /stats/years 同形）+ 最早记账日期
-Future<Map<String, dynamic>> localYears() async {
+/// 有数据年份（与 /stats/years 同形）+ 最早记账日期。
+/// clientId 非空时只取该店出货/收款（进货无店铺维度，不参与）——记账天数/全部区间按当前店铺。
+Future<Map<String, dynamic>> localYears({String? clientId}) async {
   final rows = await LocalDb.getAll('sale_items');
   final pays = await LocalDb.getAll('payments');
-  final buys = await LocalDb.getAll('purchase_items');
+  final buys = clientId == null ? await LocalDb.getAll('purchase_items') : <Map<String, dynamic>>[];
   final years = <String>{};
   String? first;
   void add(String h) {
@@ -265,8 +269,14 @@ Future<Map<String, dynamic>> localYears() async {
     years.add(h.substring(0, 4));
     if (first == null || h.compareTo(first!) < 0) first = h;
   }
-  for (final r in rows) add('${r['happened_at'] ?? ''}');
-  for (final p in pays) add('${p['happened_at'] ?? ''}');
+  for (final r in rows) {
+    if (clientId != null && '${r['client_id'] ?? ''}' != clientId) continue;
+    add('${r['happened_at'] ?? ''}');
+  }
+  for (final p in pays) {
+    if (clientId != null && '${p['client_id'] ?? ''}' != clientId) continue;
+    add('${p['happened_at'] ?? ''}');
+  }
   for (final b in buys) add('${b['happened_at'] ?? ''}');
   final list = years.map((y) => int.tryParse(y)).whereType<int>().where((n) => n >= 2000).toList()..sort();
   return {'years': list, 'first_date': first?.substring(0, 10) ?? ''};

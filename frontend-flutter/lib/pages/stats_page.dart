@@ -127,8 +127,9 @@ class _StatsPageState extends State<StatsPage> {
     } else {
       // 原生：本地库店铺镜像为权威（同步驱动刷新），页面加载零网络
       await _loadClients();
-      final localY = await localYears();
+      final localY = await localYears(clientId: _clientId);
       _years = (localY['years'] as List?)?.map((e) => '$e').toList() ?? [];
+      _firstDate = '${localY['first_date'] ?? ''}';
       if (_years.isNotEmpty && !_years.contains(_year)) _year = _years.last;
     }
     await _load(network: kIsWeb);

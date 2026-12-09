@@ -82,6 +82,7 @@ async function scanGroups(db: D1Database): Promise<string[]> {
        UNION
        SELECT si.item_id, si.unit FROM sale_items si
        WHERE NOT EXISTS (SELECT 1 FROM sale_batch_uses u WHERE u.sale_item_id = si.id)
+         AND si.quantity > 0
          AND EXISTS (SELECT 1 FROM stock_batches b WHERE b.item_id = si.item_id AND b.unit = si.unit)
      ) ORDER BY item_id, unit`,
   ).all<{ item_id: string; unit: string }>();
@@ -93,44 +94,63 @@ async function rebuildGroup(
   db: D1Database, itemId: string, unit: string,
 ): Promise<{ work: number; batches: number; uses: number }> {
   const buys = await db.prepare(
-    `SELECT id, price, quantity, happened_at, created_at FROM (
-       SELECT id, purchase_price AS price, quantity, happened_at, created_at
+    `SELECT id, price, quantity, expiry_date, happened_at, created_at FROM (
+       SELECT id, purchase_price AS price, quantity, COALESCE(expiry_date, '') AS expiry_date, happened_at, created_at
          FROM purchase_items WHERE item_id = ? AND unit = ?
        UNION ALL
-       SELECT id, price, qty AS quantity, happened_at, created_at
+       SELECT id, price, qty AS quantity, '' AS expiry_date, happened_at, created_at
          FROM stock_adjustments WHERE item_id = ? AND unit = ? AND qty > 0
      ) ORDER BY happened_at ASC, created_at ASC, id ASC`,
   ).bind(itemId, unit, itemId, unit).all<{
-    id: string; price: number; quantity: number; happened_at: string | null; created_at: string | null;
-  }>();
-
-  const events = await db.prepare(
-    `SELECT id, qty, kind, happened_at, created_at FROM (
-       SELECT id, quantity AS qty, 'sale' AS kind, happened_at, created_at
-         FROM sale_items WHERE item_id = ? AND unit = ?
-       UNION ALL
-       SELECT id, qty, 'loss' AS kind, happened_at, created_at
-         FROM loss_records WHERE item_id = ? AND unit = ?
-       UNION ALL
-       SELECT id, -qty AS qty, 'adjust' AS kind, happened_at, created_at
-         FROM stock_adjustments WHERE item_id = ? AND unit = ? AND qty < 0
-     ) ORDER BY happened_at ASC, created_at ASC, id ASC`,
-  ).bind(itemId, unit, itemId, unit, itemId, unit).all<{
-    id: string; qty: number; kind: 'sale' | 'loss' | 'adjust';
+    id: string; price: number; quantity: number; expiry_date: string | null;
     happened_at: string | null; created_at: string | null;
   }>();
 
+  const events = await db.prepare(
+    `SELECT id, qty, kind, price, happened_at, created_at FROM (
+       SELECT id, quantity AS qty, 'sale' AS kind, cost_price AS price, happened_at, created_at
+         FROM sale_items WHERE item_id = ? AND unit = ?
+       UNION ALL
+       SELECT id, qty, 'loss' AS kind, 0 AS price, happened_at, created_at
+         FROM loss_records WHERE item_id = ? AND unit = ?
+       UNION ALL
+       SELECT id, -qty AS qty, 'adjust' AS kind, 0 AS price, happened_at, created_at
+         FROM stock_adjustments WHERE item_id = ? AND unit = ? AND qty < 0
+     ) ORDER BY happened_at ASC, created_at ASC, id ASC`,
+  ).bind(itemId, unit, itemId, unit, itemId, unit).all<{
+    id: string; qty: number; kind: 'sale' | 'loss' | 'adjust'; price: number;
+    happened_at: string | null; created_at: string | null;
+  }>();
+
+  // 退货行缺成本快照（早期版本未回填 cost_price）→ 按档案进价兜底，避免退货批 0 成本
+  const archivePrice = (await db.prepare(
+    'SELECT purchase_price FROM item_prices WHERE item_id = ? AND unit = ? AND active = 1 ORDER BY created_at DESC LIMIT 1',
+  ).bind(itemId, unit).first<{ purchase_price: number }>())?.purchase_price ?? 0;
   // 内存模拟 FIFO（不逐行打 DB，避免子请求爆炸）
   const batches = buys.results.map((b) => ({
     id: b.id,
     price: Number(b.price) || 0,
     remaining: Number(b.quantity) || 0,
+    expiry_date: b.expiry_date ?? '',
     happened_at: b.happened_at ?? '',
     created_at: b.created_at ?? '',
   }));
   const uses: Array<{ saleId: string; batchId: string; qty: number }> = [];
   for (const e of events.results) {
     let need = Number(e.qty) || 0;
+    // 退货行（负数量）：退回库存，按行成本价生成一个新批次（与 sync 退货口径一致）；
+    // 不能像正常出货那样 continue，否则重建会丢掉退货批、库存和后续成本全错。
+    if (e.kind === 'sale' && need < 0) {
+      batches.push({
+        id: e.id,
+        price: Number(e.price) > 0 ? Number(e.price) : archivePrice,
+        remaining: -need,
+        expiry_date: '',
+        happened_at: e.happened_at ?? '',
+        created_at: e.created_at ?? '',
+      });
+      continue;
+    }
     if (!(need > 0)) continue;
     for (const b of batches) {
       if (need <= 0) break;
@@ -151,8 +171,8 @@ async function rebuildGroup(
   ];
   for (const b of batches) {
     stmts.push(db.prepare(
-      'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).bind(b.id, itemId, unit, b.price, Math.max(0, b.remaining), b.happened_at, b.created_at));
+      'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at, expiry_date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(b.id, itemId, unit, b.price, Math.max(0, b.remaining), b.happened_at, b.expiry_date, b.created_at));
   }
   for (const u of uses) {
     stmts.push(db.prepare(

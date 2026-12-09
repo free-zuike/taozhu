@@ -125,7 +125,8 @@ Future<({int ok, int skip})> importTradesCsv(
     final qty = double.tryParse(r['qty'] ?? '');
     final price = double.tryParse(r['price'] ?? '');
     final amount = double.tryParse(r['amount'] ?? '');
-    if (qty == null || qty <= 0) {
+    // 负数量=退货（导出后再导入/历史退货补录）：不能再按 >0 过滤
+    if (qty == null || qty == 0) {
       skip++;
       continue;
     }

@@ -163,6 +163,16 @@ describe('统计区间', () => {
     expect(b.debt).toBe(40);
   });
 
+  it('years 按店铺：first_date 只取该店出货/收款（其他店/进货不参与）', async () => {
+    const a = (await (await call(env, 'GET', '/api/v1/stats/years?client_id=c-a', token)).json()) as { first_date: string };
+    expect(a.first_date).toBe('2026-07-01');
+    const b = (await (await call(env, 'GET', '/api/v1/stats/years?client_id=c-b', token)).json()) as { first_date: string };
+    expect(b.first_date).toBe('2026-09-02');
+    // 不传店铺=全部历史（含 7 月 A 店）
+    const all = (await (await call(env, 'GET', '/api/v1/stats/years', token)).json()) as { first_date: string };
+    expect(all.first_date).toBe('2026-07-01');
+  });
+
   it('clients 无区间=全部历史累计', async () => {
     const res = await call(env, 'GET', '/api/v1/stats/clients', token);
     const d = (await res.json()) as { clients: Array<{ name: string; sales_total: number }> };

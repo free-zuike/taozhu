@@ -332,8 +332,8 @@ salesRouter.patch('/items/:id', async (c) => {
       'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).bind(id, row.item_id, unit, cost, -qty, happenedAt || row.happened_at || ''));
   } else {
-    // 退货改回正常出货：先删该行退货批次，再按正常出货消耗批次
-    if (oldIsReturn) fifoStmts.push(c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+    // 退货改回正常出货：退货批次必须先落库删除，consume 的 SELECT 不能看到即将删除的批次
+    if (oldIsReturn) await c.env.DB.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id).run();
     const { result: fifo, stmts } = await consumeFifoStatements(c.env.DB, row.item_id, unit, qty, id);
     fifoStmts.push(...stmts);
     if (!costGiven) {
@@ -401,10 +401,11 @@ salesRouter.patch('/:id', adminOnly(), async (c) => {
     for (const it of oldItems.results) {
       batch.push(stockDeltaFor(c.env.DB, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1));
     }
-    // 退货行没有批次占用，反而建了恢复批次：重建前删除，否则编辑后残留幽灵批次
-    batch.push(c.env.DB.prepare(
+    // 退货行没有批次占用，反而建了恢复批次：重建前**先落库删除**（不是放进 batch 延后执行），
+    // 否则下面 consume 的 SELECT 仍会看到即将删除的退货批，把新出货行挂到幽灵批次上
+    await c.env.DB.prepare(
       'DELETE FROM stock_batches WHERE batch_id IN (SELECT id FROM sale_items WHERE sale_id = ? AND quantity < 0)',
-    ).bind(id));
+    ).bind(id).run();
     // 记录旧行 id：重建换 id 的行其 sale_item 附件引用会残留（服务器多计），重建后清理
     const oldLineIds = (await c.env.DB.prepare('SELECT id FROM sale_items WHERE sale_id = ?').bind(id)
       .all<{ id: string }>()).results.map((r) => r.id);

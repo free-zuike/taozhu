@@ -236,16 +236,17 @@ async function applySaleUpsert(db: D1Database, id: string, p: Record<string, any
   const batch: D1PreparedStatement[] = [];
   const relAll: D1PreparedStatement[] = [];
   for (const o of old.results) {
-    if (Number(o.quantity) < 0) continue; // 退货行没有批次占用
+    if (Number(o.quantity) < 0) {
+      // 退货行没有批次占用，但它的恢复批次必须先物理删除——否则下面 consume 的 SELECT
+      // 仍会看到这个即将删除的批次，把新出货行挂到幽灵批次上（退货改回出货时成本/库存错乱）
+      relAll.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(o.id));
+      continue;
+    }
     relAll.push(...(await releaseSaleUsesStatements(db, o.id)));
   }
-  // 释放批次先落库：下面 FIFO 消耗的 SELECT 才能看到恢复后的 remaining
+  // 释放批次先落库：下面 FIFO 消耗的 SELECT 才能看到恢复后的 remaining / 退货批已删除
   if (relAll.length > 0) await db.batch(relAll);
   batch.push(...old.results.map((it) => stockDeltaFor(db, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1)));
-  // 旧退货行的恢复批次随重建删除（否则编辑/恢复后同一行残留两份批次）
-  for (const o of old.results) {
-    if (Number(o.quantity) < 0) batch.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(o.id));
-  }
   batch.push(db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id));
   for (const it of ((p.items as Record<string, any>[]) ?? [])) {
     const qty = Number(it.quantity) || 0;
@@ -658,13 +659,14 @@ export async function applyChange(
           if (rel.length > 0) await db.batch(rel);
         } catch (_) {}
         let fifoStmts: D1PreparedStatement[] = [];
+        // 行内进价快照：退货缺价时按档案进价（批次价与行成本保持一致，否则毛利虚高）
+        let rowCost = Number(p.cost_price) || 0;
         try {
           if (isReturn) {
             // 退货：不消耗批次；按退货成本恢复一个批次（手动进价优先，否则档案进价）。
             // 同 id 先删后插：编辑退货行不会残留旧批次。
-            let cost = Number(p.cost_price) || 0;
-            if (!(cost > 0)) {
-              cost = (await db.prepare(
+            if (!(rowCost > 0)) {
+              rowCost = (await db.prepare(
                 'SELECT purchase_price FROM item_prices WHERE item_id = ? AND unit = ? AND active = 1 ORDER BY created_at DESC LIMIT 1',
               ).bind(itemId, unit).first<{ purchase_price: number }>())?.purchase_price ?? 0;
             }
@@ -672,11 +674,11 @@ export async function applyChange(
             fifoStmts.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
             fifoStmts.push(db.prepare(
               'INSERT INTO stock_batches (batch_id, item_id, unit, price, remaining, happened_at) VALUES (?, ?, ?, ?, ?, ?)',
-            ).bind(id, itemId, unit, cost, -qty, happenedAt));
+            ).bind(id, itemId, unit, rowCost, -qty, happenedAt));
           } else {
-            // 退货改回正常出货：先删该行退货批次，再按正常出货消耗批次
+            // 退货改回正常出货：退货批次必须先落库删除，consume 的 SELECT 不能看到即将删除的批次
             if (oldRow && Number(oldRow.quantity) < 0) {
-              fifoStmts.push(db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id));
+              try { await db.prepare('DELETE FROM stock_batches WHERE batch_id = ?').bind(id).run(); } catch (_) {}
             }
             fifoStmts.push(...(await consumeFifoStatements(db, itemId, unit, qty, id)).stmts);
           }
@@ -695,7 +697,7 @@ export async function applyChange(
                quantity = excluded.quantity, count_qty = excluded.count_qty, sale_price = excluded.sale_price, cost_price = excluded.cost_price,
                amount = excluded.amount, happened_at = excluded.happened_at, note = excluded.note, client_id = excluded.client_id, sort = excluded.sort`,
           ).bind(id, saleId, itemId, unit, qty, effCount === qty ? null : effCount,
-            Number(p.sale_price) || 0, Number(p.cost_price) || 0, amount,
+            Number(p.sale_price) || 0, rowCost, amount,
             p.happened_at || null, p.note ?? '', p.client_id ?? '', Number(p.sort) || 0),
           ...stock,
         ]);

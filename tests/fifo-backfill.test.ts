@@ -166,6 +166,30 @@ describe('历史 FIFO 批次账回填', () => {
     expect(r2.paused).toBe(false);
   });
 
+  it('退货行：负数量回填为退货批次，不被当作出货消耗', async () => {
+    // i3：进货 10@2 → 退货 3（成本 2）→ 库存 13，退货批 3@2
+    await env.DB.prepare(
+      `INSERT INTO purchase_items (id, purchase_id, item_id, unit, quantity, purchase_price, amount, happened_at, expiry_date, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind('pi-ret', 'p-ret', 'i3', '斤', 10, 2, 20, '2026-03-01', '2026-06-01', '2026-03-01T00:00:01Z').run();
+    await env.DB.prepare(
+      `INSERT INTO sale_items (id, sale_id, item_id, client_id, unit, quantity, sale_price, cost_price, amount, happened_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind('si-ret', 's-ret', 'i3', 'c', '斤', -3, 3, 2, -9, '2026-03-02', '2026-03-02T00:00:01Z').run();
+    const r = (await (await call(env, 'POST', '/api/v1/maintenance/fifo-backfill', token, { max_groups: 20 })).json()) as { done: boolean };
+    expect(r.done).toBe(true);
+    const batches = (await env.DB.prepare(
+      'SELECT batch_id, remaining, price, expiry_date FROM stock_batches WHERE item_id = ? ORDER BY batch_id',
+    ).bind('i3').all<{ batch_id: string; remaining: number; price: number; expiry_date: string | null }>()).results;
+    expect(Object.fromEntries(batches.map((x) => [x.batch_id, x.remaining]))).toEqual({ 'pi-ret': 10, 'si-ret': 3 });
+    expect(batches.find((x) => x.batch_id === 'si-ret')?.price).toBe(2);
+    // 重建不能丢进货批次有效期（否则库存预警/临期提醒失效）
+    expect(batches.find((x) => x.batch_id === 'pi-ret')?.expiry_date).toBe('2026-06-01');
+    // 退货行没有出货占用（sale_batch_uses 不应凭空生成）
+    const uses = await env.DB.prepare("SELECT COUNT(*) AS n FROM sale_batch_uses WHERE sale_item_id = 'si-ret'").first<{ n: number }>();
+    expect(uses?.n ?? 0).toBe(0);
+  });
+
   it('员工无权调用', async () => {
     await call(env, 'POST', '/api/v1/users', token, { username: 'staff1', password: 'staff123', role: 'staff' });
     const login = await call(env, 'POST', '/api/v1/auth/login', undefined, { username: 'staff1', password: 'staff123' });

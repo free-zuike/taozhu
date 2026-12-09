@@ -13,6 +13,20 @@ import '../widgets/number_pad_field.dart';
 import '../widgets/center_sheet.dart';
 import 'router.dart';
 
+/// 价格输入框回显：去尾零（3.00→3、3.50→3.5），不跟随舍入位数；空值保持空
+String _priceText(Object? v) {
+  if (v == null || '$v'.isEmpty) return '';
+  final d = v is num ? v.toDouble() : double.tryParse('$v');
+  return d == null ? '$v' : fmtPrice(d);
+}
+
+/// 数量/规格输入框回显：去尾零但不做舍入（0.125 保持 0.125）
+String _numText(Object? v) {
+  if (v == null || '$v'.isEmpty) return '';
+  final d = v is num ? v.toDouble() : double.tryParse('$v');
+  return d == null ? '$v' : fmtNumInput(d);
+}
+
 class ItemsPage extends StatefulWidget {
   const ItemsPage({super.key});
   @override
@@ -827,9 +841,9 @@ class _ItemEditPageState extends State<_ItemEditPage> {
         _priceRows = prices
             .map((p) => _newRow(
                   '${p['unit'] ?? ''}',
-                  '${p['purchase_price'] ?? ''}',
-                  '${p['sale_price'] ?? ''}',
-                  '${p['per'] ?? ''}',
+                  _priceText(p['purchase_price']),
+                  _priceText(p['sale_price']),
+                  _numText(p['per']),
                 ))
             .toList();
         _priceIds = prices
@@ -870,7 +884,7 @@ class _ItemEditPageState extends State<_ItemEditPage> {
               final match = orig.where((x) => '${x['unit']}' == unit && '${x['group_id']}' == '${g['id']}').firstOrNull;
               return {
                 'groupId': '${g['id']}',
-                'ctrl': TextEditingController(text: match != null ? '${match['sale_price'] ?? ''}' : ''),
+                'ctrl': TextEditingController(text: match != null ? _priceText(match['sale_price']) : ''),
                 'id': match != null ? '${match['id']}' : null,
               };
             }(),

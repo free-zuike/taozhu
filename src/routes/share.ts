@@ -103,18 +103,24 @@ export function renderShareHtml(payloadJson: string): string {
   // 坏数据（非数字字符串/NaN）不再渲染成 ¥NaN，统一按 0 处理
   const num = (v: unknown): number => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
   const fmt = (v: unknown): string => num(v).toFixed(2);
+  // 金额展示：负数用 -¥9.00（而不是 ¥-9.00）
+  const money = (v: unknown): string => `${num(v) < 0 ? '-' : ''}¥${fmt(Math.abs(num(v)))}`;
   const sales = Array.isArray(data.sales) ? (data.sales as Record<string, unknown>[]) : [];
   const payments = Array.isArray(data.payments) ? (data.payments as Record<string, unknown>[]) : [];
   const saleRows = sales
-    .map((s) => `<tr><td>${esc(s.date)}</td><td>${esc(s.name)}</td><td>${esc(s.items)}</td><td class="num">¥${fmt(s.amount)}</td></tr>`)
+    .map((s) => `<tr><td>${esc(s.date)}</td><td>${esc(s.name)}</td><td>${esc(s.items)}</td><td class="num">${money(s.amount)}</td></tr>`)
     .join('');
   const payRows = payments
     .map((p) => {
       const w = num(p.waived);
-      return `<tr><td>${esc(p.date)}</td><td>${esc(p.method || '—')}</td><td class="num">¥${fmt(p.amount)}</td>${w > 0 ? `<td class="num">¥${fmt(w)}</td>` : '<td class="num">—</td>'}</tr>`;
+      return `<tr><td>${esc(p.date)}</td><td>${esc(p.method || '—')}</td><td class="num">${money(p.amount)}</td>${w > 0 ? `<td class="num">¥${fmt(w)}</td>` : '<td class="num">—</td>'}</tr>`;
     })
     .join('');
-  const totalSales = sales.reduce((s, x) => s + num(x.amount), 0);
+  const netSales = sales.reduce((s, x) => s + num(x.amount), 0);
+  // 新版本前端传 sale_gross/sale_returns（出货合计只算正数、退货单列）；旧分享 payload 无字段 → 明细净额兜底
+  const hasSplit = data.sale_gross !== undefined && data.sale_gross !== null;
+  const totalSales = hasSplit ? num(data.sale_gross) : netSales;
+  const totalReturns = hasSplit ? Math.abs(num(data.sale_returns)) : 0;
   const totalPaid = payments.reduce((s, x) => s + num(x.amount), 0);
   return `<!DOCTYPE html>
 <html lang="zh">
@@ -145,7 +151,7 @@ export function renderShareHtml(payloadJson: string): string {
     <table><thead><tr><th>日期</th><th>店铺/商品</th><th>明细</th><th class="num">金额</th></tr></thead><tbody>${saleRows || '<tr><td colspan="4">无</td></tr>'}</tbody></table>
     <h2>收款明细（${payments.length} 笔）</h2>
     <table><thead><tr><th>日期</th><th>方式</th><th class="num">实收</th><th class="num">平账</th></tr></thead><tbody>${payRows || '<tr><td colspan="4">无</td></tr>'}</tbody></table>
-    <div class="meta" style="margin-top:12px">出货合计 ¥${fmt(totalSales)} · 收款合计 ¥${fmt(totalPaid)}</div>
+    <div class="meta" style="margin-top:12px">出货合计 ${money(totalSales)}${totalReturns > 0 ? ` · 退货合计 -¥${fmt(totalReturns)}` : ''} · 收款合计 ${money(totalPaid)}</div>
     <div class="footer">由「陶朱进销存」生成 · 数据来自 ${esc(data.from || '')} 至 ${esc(data.to || '')}</div>
   </div>
 </body>

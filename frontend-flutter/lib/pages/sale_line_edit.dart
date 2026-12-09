@@ -291,10 +291,21 @@ Future<Map<String, dynamic>?> editSaleLine(
         final updated = <Map<String, dynamic>>[];
         for (final it in items0) {
           final itM = Map<String, dynamic>.from(it);
-          if ('${it['id']}' == itemId && choseItem != null) {
-            final ci = choseItem!; // 闭包捕获变量无 promotion，显式非空断言
-            itM['item_id'] = ci['id'];
-            itM['item_name'] = '${ci['name'] ?? ''}';
+          if ('${it['id']}' == itemId) {
+            if (choseItem != null) {
+              final ci = choseItem!; // 闭包捕获变量无 promotion，显式非空断言
+              itM['item_id'] = ci['id'];
+              itM['item_name'] = '${ci['name'] ?? ''}';
+            }
+            // 换商品同时改了数量/售价/单位/日期/备注：一并应用（此前只换 item_id，其他编辑被丢掉）
+            itM['quantity'] = qty;
+            itM['unit'] = unit;
+            itM['count_qty'] = countQty;
+            itM['sale_price'] = price;
+            if (cost != null) itM['cost_price'] = cost;
+            itM['amount'] = qty * price;
+            itM['happened_at'] = date;
+            itM['note'] = note;
           }
           final iid = '${itM['item_id'] ?? ''}';
           final iunit = '${itM['unit'] ?? ''}';
