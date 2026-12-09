@@ -754,7 +754,20 @@ class _SalePageState extends State<SalePage> {
             : (clientOf['${r['sale_id'] ?? ''}'] ?? '');
         return cid == _clientId && '${r['item_id'] ?? ''}' == item.id;
       }).toList()
-        ..sort((a, b) => '${b['happened_at'] ?? ''}'.compareTo('${a['happened_at'] ?? ''}'));
+        ..sort((a, b) {
+          // "最近成交"按录入先后（created_at → 发生日期 → id 时间序）：
+          // 补录历史日期的单不应把真正最近一次成交价挤掉
+          final ca = '${a['created_at'] ?? ''}';
+          final cb = '${b['created_at'] ?? ''}';
+          if (ca.isNotEmpty && cb.isNotEmpty) {
+            final c = cb.compareTo(ca);
+            if (c != 0) return c;
+          }
+          final ha = '${a['happened_at'] ?? ''}';
+          final hb = '${b['happened_at'] ?? ''}';
+          if (ha != hb) return hb.compareTo(ha);
+          return '${b['id'] ?? ''}'.compareTo('${a['id'] ?? ''}');
+        });
       if (mine.isNotEmpty) {
         final last = mine.first;
         final unit = '${last['unit'] ?? ''}';
@@ -2267,13 +2280,16 @@ double _fifoCost(
                     for (var si = 0; si < _suggests.length; si++)
                       InkWell(
                         borderRadius: BorderRadius.circular(10),
-                        onTap: () {
+                        onTap: () async {
                           final opt = _suggests[si]; // 先取局部引用：onTapOutside 延迟清空前仍有效
-                          _selectItem(row, opt);
                           setState(() {
                             _suggestFor = null;
                             _suggests = const [];
                           });
+                          // 选中商品带出「当前店铺最近成交价」→ 等级价 → 商品库默认
+                          //（此前走 _selectItem 直接取商品库固定价：识别错商品后改选价格不对）
+                          await _selectItemRecent(row, opt);
+                          if (mounted) setState(() {}); // 价格/合计刷新（异步读最近价）
                         },
                         child: Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),

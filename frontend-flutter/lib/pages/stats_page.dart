@@ -496,7 +496,7 @@ class _StatsPageState extends State<StatsPage> {
                         _success,
                         '${c['name']}',
                         '出货 ¥${fmtMoney(_num(c['sales_total']))} · 已收 ¥${fmtMoney(_num(c['paid_total']))}${_canSeeProfit ? ' · 毛利 ¥${fmtMoney(_num(c['gross_profit']))}' : ''}',
-                        '欠 ¥${fmtByUnit(_num(c['sales_total']) - _num(c['paid_total']), '${c['round_unit'] ?? ''}')}',
+                        '欠 ¥${fmtByUnit(_num(c['sales_total']) - _num(c['paid_total']), displayUnitOf(c['round_stage'], c['round_unit']))}',
                         amountColor: _num(c['sales_total']) > _num(c['paid_total'])
                             ? _danger
                             : _success,

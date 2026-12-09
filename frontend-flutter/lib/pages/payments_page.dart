@@ -380,7 +380,7 @@ class _PaymentsPageState extends State<PaymentsPage> {
                             items: _clients
                                 .map((c) => DropdownMenuItem(
                                     value: c['id'] as String,
-                                    child: Text('${c['name']}（欠 ¥${fmtByUnit(_debtOf(c), '${c['round_unit'] ?? 'fen'}')}）')))
+                                    child: Text('${c['name']}（欠 ¥${fmtByUnit(_debtOf(c), displayUnitOf(c['round_stage'], c['round_unit']))}）')))
                                 .toList(),
                             onChanged: (v) => setState(() {
                               _clientId = v;

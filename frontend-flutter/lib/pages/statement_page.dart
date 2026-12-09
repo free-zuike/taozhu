@@ -49,12 +49,12 @@ class _StatementPageState extends State<StatementPage> {
     return 1;
   }
 
-  /// 选中店铺抹零精度（期末欠款显示按店铺 round_unit：元/角/分；全部店铺=fen）
+  /// 选中店铺的金额显示精度：不舍零→全局舍入位数；抹零→店铺 round_unit；全部店铺→fen。
+  /// （round_unit 只是抹零档位，不能把不舍零的金额显示成整数——用户"设置不舍零，对账单却舍0"根因）
   String get _stmtUnit {
     if (_clientId != null) {
       final c = _clients.where((x) => '${x['id']}' == _clientId).firstOrNull;
-      final u = '${c?['round_unit'] ?? ''}';
-      if (u == 'yuan' || u == 'jiao') return u;
+      return displayUnitOf(c?['round_stage'], c?['round_unit']);
     }
     return 'fen';
   }

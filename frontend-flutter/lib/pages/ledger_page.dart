@@ -871,7 +871,7 @@ class _LedgerPageState extends State<LedgerPage> {
       subtitle: _isStaff
           ? null // 店员不显示商品数量/欠款（经营数据）
           : Text(
-              '商品 ${_statCount(c)} 件 · 欠 ¥${fmtByUnit(_statDebt(c), '${c['round_unit'] ?? ''}')}',
+              '商品 ${_statCount(c)} 件 · 欠 ¥${fmtByUnit(_statDebt(c), displayUnitOf(c['round_stage'], c['round_unit']))}',
               style: TextStyle(
                 fontSize: 12,
                 color: Theme.of(context).brightness == Brightness.dark
