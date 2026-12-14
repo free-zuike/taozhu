@@ -89,6 +89,10 @@ class _SalePageState extends State<SalePage> {
   /// 点输入框外部后延迟收起联想列表：手指按下候选时取消，避免"按住稍久/列表随键盘移动"
   /// 导致候选先消失、点击落空（用户反馈自动匹配商品点不上）
   Timer? _suggestClearTimer;
+  /// 候选上的原始指针手势：点候选时输入法/焦点变化会吞掉 InkWell 的 onTap（首次联想点不上、
+  /// 重新输入后点得上），这里用 pointer down/up 自己判定并选中，绕开输入法焦点与布局变化。
+  Offset? _suggestDownAt;
+  bool _suggestDragged = false;
   // 商品下拉菜单项缓存：行组件不再每次 build 重建 items（目录大时明显降卡顿）
   List<DropdownMenuItem<String>> _itemMenus = [];
   String? _clientId;
@@ -796,6 +800,21 @@ class _SalePageState extends State<SalePage> {
     // 无该店铺最近成交（或价格无效）→ 等级价（该店铺价格组对应该商品售价）
     if (await _applyGroupPrice(row, item)) return;
     _selectItem(row, item);
+  }
+
+  /// 选中某条联想候选：pointer up 与 InkWell.onTap 双通道都调这里，
+  /// 先清空联想列表再读价格，重复调用有幂等保护（不会被后到的 onTap 二次触发）。
+  Future<void> _pickSuggestAt(_Row row, int si) async {
+    if (_suggestFor != row || si < 0 || si >= _suggests.length) return;
+    final opt = _suggests[si];
+    _suggestClearTimer?.cancel();
+    _suggestDownAt = null;
+    setState(() {
+      _suggestFor = null;
+      _suggests = const [];
+    });
+    await _selectItemRecent(row, opt);
+    if (mounted) setState(() {}); // 价格/合计刷新（异步读最近价）
   }
 
   /// 名称输入变化：精确匹配到已有商品 → 关联（**不覆盖识别/手填的价格与单位**——
@@ -2266,10 +2285,10 @@ double _fifoCost(
                   decoration: _fieldDec(label: '商品名称（可输入或选择）'),
                   onChanged: (v) => _onNameChanged(row, v),
                   onTapOutside: (_) {
-                    // 延迟清空：候选 onTap（抬起）在此回调之后触发；候选按下时还会取消定时器，
-                    // 避免手指按得稍久（>150ms）候选先消失导致点击落空
+                    // 手指正按在候选上：不要启动收起定时器（否则按住稍久列表先消失，点击落空）
+                    if (_suggestDownAt != null) return;
                     _suggestClearTimer?.cancel();
-                    _suggestClearTimer = Timer(const Duration(milliseconds: 250), () {
+                    _suggestClearTimer = Timer(const Duration(milliseconds: 600), () {
                       if (mounted && _suggestFor == row) {
                         setState(() {
                           _suggestFor = null;
@@ -2340,22 +2359,31 @@ double _fifoCost(
                   children: [
                     for (var si = 0; si < _suggests.length; si++)
                       Listener(
-                        // 手指按下候选即取消"点外部收起"定时器：稍慢的点击/键盘收起导致布局移动时
-                        // 候选不会先消失，onTap 能正常选中（用户"自动匹配的商品点不上"根因）
-                        onPointerDown: (_) => _suggestClearTimer?.cancel(),
+                        // 原始指针判定：输入法/焦点变化会把 InkWell.onTap 吞掉（首次联想点不上，
+                        // 重新输入后再点才行）；pointer down/up 不参与手势竞争，抬起即选中。
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (e) {
+                          _suggestClearTimer?.cancel();
+                          _suggestDownAt = e.position;
+                          _suggestDragged = false;
+                        },
+                        onPointerMove: (e) {
+                          final d = _suggestDownAt;
+                          if (d != null && (e.position - d).distance > 8) _suggestDragged = true;
+                        },
+                        onPointerUp: (_) {
+                          final dragged = _suggestDragged;
+                          _suggestDownAt = null;
+                          _suggestDragged = false;
+                          if (!dragged) unawaited(_pickSuggestAt(row, si));
+                        },
+                        onPointerCancel: (_) {
+                          _suggestDownAt = null;
+                          _suggestDragged = false;
+                        },
                         child: InkWell(
                           borderRadius: BorderRadius.circular(10),
-                          onTap: () async {
-                            final opt = _suggests[si]; // 先取局部引用：onTapOutside 延迟清空前仍有效
-                            setState(() {
-                              _suggestFor = null;
-                              _suggests = const [];
-                            });
-                            // 选中商品带出「当前店铺最近成交价」→ 等级价 → 商品库默认
-                            //（此前走 _selectItem 直接取商品库固定价：识别错商品后改选价格不对）
-                            await _selectItemRecent(row, opt);
-                            if (mounted) setState(() {}); // 价格/合计刷新（异步读最近价）
-                          },
+                          onTap: () => unawaited(_pickSuggestAt(row, si)),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                             child: Row(children: [
