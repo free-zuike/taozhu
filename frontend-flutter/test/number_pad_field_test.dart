@@ -7,15 +7,8 @@ import 'package:taozhu_app/widgets/number_pad_field.dart';
 
 void main() {
   // 测试默认画布 800x600：键盘弹层高度上限 9/16，含"-"键时内容会溢出屏幕，
-  // 拉高画布保证所有键可见可点
-  final binding = TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async {
-    await binding.setSurfaceSize(const Size(800, 1280));
-  });
-  tearDownAll(() async {
-    await binding.setSurfaceSize(null);
-  });
-
+  // 拉高画布保证所有键可见可点（tester.view 只能在 testWidgets 内设置，
+  // binding.setSurfaceSize 在 setUpAll 里会触发 inTest 断言——CI 上踩过）
   Future<void> pumpField(
     WidgetTester tester, {
     required TextEditingController controller,
@@ -23,6 +16,9 @@ void main() {
     int? maxLength,
     ValueChanged<String>? onChanged,
   }) async {
+    tester.view.physicalSize = const Size(800, 1280);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: NumberPadField(
