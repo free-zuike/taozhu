@@ -81,7 +81,8 @@ export function fmtPrice(v: number): string {
  *  用户"店铺按天抹零精度元，欠款应显示整元而非到分"。 */
 export function fmtByUnit(v: number, unit?: string): string {
   const u = unit || 'fen';
-  if (u === 'yuan') return String(Math.round(v));
+  // 元=整数：负半元远离零（-1234.5→-1235），对齐 Dart num.round——三端欠款显示一致
+  if (u === 'yuan') return String(v < 0 ? -Math.round(-v) : Math.round(v));
   if (u === 'jiao') return v.toFixed(1);
   return fmtAmount(v);
 }

@@ -699,6 +699,8 @@ jobs:
         working-directory: frontend-uni
         run: |
           npm ci
+          # 共享逻辑单测（金额/日期/对账单模板渲染——vitest 独立配置，不加载 uni vue 插件链）
+          npm test
           npm run build:mp-weixin
 
       - name: 精简小程序包体（H5 专用字体/源码副本不进小程序包，规避微信 2MB 上限）

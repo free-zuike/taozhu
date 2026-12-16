@@ -228,9 +228,23 @@ onShow(async () => {
   if (isAdmin.value) loadBackupStatus();
 });
 
-/// 备份状态（入口直接可见）：取云端最新备份算距今天数，>7 天红色警示（对齐 App 我的页）
+/// 备份状态（入口直接可见）：取云端最新备份算距今天数，>7 天红色警示（对齐 App 我的页）；
+/// 最近一次运行 failed → 无论距上次成功多久都直接红字「上次备份失败」（曾连续失败 6 天
+/// 却只显示灰色「上次备份：5 天前」——失败必须比"有点久"更显眼），running → 正在备份。
 async function loadBackupStatus() {
   try {
+    const r = await request<{ run?: { status?: string } | null }>('/backup/runs/latest', 'GET').catch(() => null);
+    const run = r?.run;
+    if (run?.status === 'failed') {
+      backupStatus.value = '上次备份失败，点此查看详情';
+      backupWarn.value = true;
+      return;
+    }
+    if (run?.status === 'running') {
+      backupStatus.value = '正在备份…';
+      backupWarn.value = false;
+      return;
+    }
     const d = await request<{ files?: Array<{ created_at?: string }> }>('/backup/files', 'GET').catch(() => null);
     const list = d?.files || [];
     if (!list.length) {

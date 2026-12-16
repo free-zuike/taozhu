@@ -303,11 +303,35 @@ class _MyPageState extends State<MyPage> {
     }
   }
 
-  /// 备份状态（我的页入口直接可见）：取云端最新备份算距今天数，>7 天红色警示。
+  /// 备份状态（我的页入口直接可见）：取云端最新备份算距今天数，>7 天红色警示；
+  /// 最近一次运行 failed → 无论距上次成功多久都直接红字「上次备份失败」（曾连续失败 6 天
+  /// 却只显示灰色「上次备份：5 天前」，跑挂了看不出来——失败必须比"有点久"更显眼）。
   /// 店员（接口 403）/离线/未备份 → 回落默认文案，不阻塞页面。
   Future<void> _loadBackupStatus() async {
     try {
       final d = await Api.instance.get('/backup/files');
+      // 最近一次运行状态与文件列表并行取：failed 覆盖天数文案（runs/latest 按开始时间倒序，
+      // 若最新 run 是 failed，则最新成功文件必然早于它，覆盖语义正确）
+      Map? run;
+      try {
+        run = (await Api.instance.get('/backup/runs/latest'))['run'] as Map?;
+      } catch (_) {
+        // 店员 403 / 离线：无运行状态，走天数文案
+      }
+      if (run?['status'] == 'failed') {
+        if (mounted) setState(() {
+          _backupStatus = '上次备份失败，点此查看详情';
+          _backupWarn = true;
+        });
+        return;
+      }
+      if (run?['status'] == 'running') {
+        if (mounted) setState(() {
+          _backupStatus = '正在备份…';
+          _backupWarn = false;
+        });
+        return;
+      }
       final list = ((d['files'] as List?) ?? []).cast<Map<String, dynamic>>();
       if (!mounted) return;
       if (list.isEmpty) {

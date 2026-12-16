@@ -120,14 +120,20 @@ function fmtMoney(v: number): string {
   return (Math.round(v * 100) / 100).toFixed(2);
 }
 
+/// 整元取整（负数对称、远离零）：JS Math.round 对 -x.5 向 +∞ 取整（-1234.5→-1234），
+/// Dart num.round 远离零（→-1235）——三端显示对齐 Dart（App 对账单/欠款同口径）
+function roundYuan(v: number): number {
+  return v < 0 ? -Math.round(-v) : Math.round(v);
+}
+
 function fmtMoneyU(v: number, unit: string): string {
-  if (unit === 'yuan') return `${Math.round(v)}`;
+  if (unit === 'yuan') return `${roundYuan(v)}`;
   if (unit === 'jiao') return v.toFixed(1);
   return fmtMoney(v);
 }
 
 function numU(v: number, unit: string): string {
-  if (unit === 'yuan') return `${Math.round(v)}`;
+  if (unit === 'yuan') return `${roundYuan(v)}`;
   if (unit === 'jiao') return v.toFixed(1);
   return (Math.round(v * 100) / 100).toFixed(2);
 }
@@ -194,7 +200,7 @@ function replaceVars(text: string, d: TemplateData): string {
       .replaceAll('{出货合计}', fmtMoneyU(saleTotal, d.displayUnit))
       .replaceAll('{退货合计}', fmtMoneyU(returnTotal, d.displayUnit))
       .replaceAll('{收款合计}', fmtMoneyU(payTotal, d.displayUnit))
-      .replaceAll('{期末欠款}', d.debtUnit === 'yuan' ? `${Math.round(d.debtEnd)}` : (d.debtUnit === 'jiao' ? d.debtEnd.toFixed(1) : fmtMoney(d.debtEnd)))
+      .replaceAll('{期末欠款}', d.debtUnit === 'yuan' ? `${roundYuan(d.debtEnd)}` : (d.debtUnit === 'jiao' ? d.debtEnd.toFixed(1) : fmtMoney(d.debtEnd)))
       .replaceAll('{出货笔数}', `${d.sales.length}`)
       .replaceAll('{月合计}', fmtMoneyU(daily.total, d.displayUnit))
       .replaceAll('{1-10日合计}', segSum(1, 10))
