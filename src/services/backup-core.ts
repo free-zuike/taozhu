@@ -319,9 +319,23 @@ export async function buildBackupArchive(
   const refs = await db.prepare('SELECT DISTINCT file_key AS key FROM attachment_refs').all<{ key: string }>();
   const keys = refs.results.map((r) => r.key).filter((k): k is string => !!k);
   log?.(`附件 ${keys.length} 个，开始打包…`);
-  // 3) zip 打包：附件流式入包（zip.js useWebWorkers=false，Worker 环境不派生子 worker）
-  const { ZipWriter, BlobWriter } = await import('@zip.js/zip.js');
-  const zipWriter = new ZipWriter(new BlobWriter('application/zip'), { useWebWorkers: false });
+  // 3) zip 打包：**直接流式写入存储端**（R2 put 接受 ReadableStream）。
+  // 之前用 BlobWriter 把整个 zip 留在 Durable Object 内存里，附件从 211 涨到 344 后
+  // 打包阶段直接 "Memory limit exceeded before EOF"（DO 128MB 上限）→ 自动备份连续失败。
+  const { ZipWriter } = await import('@zip.js/zip.js');
+  const key = `${BACKUP_PREFIX}${bjStamp(new Date())}.zip`;
+  let written = 0;
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      written += chunk?.length ?? 0;
+      controller.enqueue(chunk);
+    },
+  });
+  // 先启动存储端消费（与 zip 写入并行），不把整包累积在内存
+  let putError: unknown = null;
+  const putPromise = store.put(key, counter.readable, 'application/zip')
+    .catch((e) => { putError = e; });
+  const zipWriter = new ZipWriter(counter.writable, { useWebWorkers: false });
   const now = new Date().toISOString();
   await zipWriter.add('meta.json', new Blob([JSON.stringify({ schemaVersion: 1, appVersion: APP_VERSION, exported_at: now }, null, 2)], { type: 'application/json' }).stream());
   await zipWriter.add('db.json', new Blob([JSON.stringify({ exported_at: now, data })], { type: 'application/json' }).stream());
@@ -334,22 +348,17 @@ export async function buildBackupArchive(
         attFailed.push(k);
         continue;
       }
-      // 附件原始字节流式进 zip（不整体进内存）；zip 输出 Blob 由 close 汇总
+      // 附件原始字节流式进 zip；zip 输出同时流向 R2，不整包驻留内存
       await zipWriter.add(`attachments/${k}`, obj.body);
       attOk++;
     } catch {
       attFailed.push(k);
     }
   }
-  const blob = await zipWriter.close();
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  log?.(`归档打包完成：${(bytes.length / 1048576).toFixed(2)} MB`);
-  // 4) 写入存储端（失败=整体 failed）
-  const key = `${BACKUP_PREFIX}${bjStamp(new Date())}.zip`;
-  try {
-    await store.put(key, bytes, 'application/zip');
-  } catch (e) {
-    const message = `上传备份失败：${(e as Error).message}`;
+  await zipWriter.close();
+  await putPromise;
+  if (putError) {
+    const message = `上传备份失败：${(putError as Error).message}`;
     log?.(message);
     await touch('failed', message, { finished: true });
     return {
@@ -358,6 +367,7 @@ export async function buildBackupArchive(
       attachments: { total: keys.length, ok: attOk, failed: attFailed.length },
     };
   }
+  log?.(`归档打包完成：${(written / 1048576).toFixed(2)} MB`);
   log?.(`已写入存储端：${key.slice(BACKUP_PREFIX.length)}`);
   // 5) 清理超保留份数（失败不改变备份结果，best-effort）
   try {
@@ -380,10 +390,10 @@ export async function buildBackupArchive(
   await touch(status, message, {
     finished: true,
     file_name: key.slice(BACKUP_PREFIX.length),
-    size: bytes.length,
+    size: written,
   });
   return {
-    key, size: bytes.length, status, message,
+    key, size: written, status, message,
     tables: { total: tables.length, ok: tables.length - failedTables.length, failed: failedTables },
     attachments: { total: keys.length, ok: attOk, failed: attFailed.length },
   };
