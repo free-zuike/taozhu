@@ -135,21 +135,35 @@ backupRouter.post('/now', async (c) => {
 });
 
 // GET /backup/files — 备份历史列表（新→旧；兼容 .zip 归档包与历史 .json）
+// v0.17.542 起备份为多分卷（{stamp}.partN.zip）：同 stamp 的分卷聚合成一个逻辑条目
+// （size 合计、parts 卷数），前端拿到的 name 仍传给 /restore（服务端按 stamp 聚合解包）。
 backupRouter.get('/files', async (c) => {
   const store = createStorage(c.env);
   const list = await store.list(BACKUP_PREFIX);
-  const files = list.objects
-    .map((o) => {
-      const name = o.key.slice(BACKUP_PREFIX.length);
-      return {
-        name,
-        name_display: formatBackupName(name),
-        key: o.key,
-        size: o.size,
-        created_at: o.uploaded?.toISOString() ?? '',
-      };
-    })
-    .sort((a, b) => b.key.localeCompare(a.key));
+  const grouped = new Map<string, { name: string; key: string; size: number; created_at: string; parts: number }>();
+  const standalone: Array<{ name: string; name_display: string; key: string; size: number; created_at: string }> = [];
+  for (const o of list.objects) {
+    const name = o.key.slice(BACKUP_PREFIX.length);
+    const created = o.uploaded?.toISOString() ?? '';
+    const m = name.match(/^(.+)\.part(\d+)\.zip$/);
+    if (m) {
+      const logical = `${m[1]}.zip`;
+      let g = grouped.get(logical);
+      if (!g) {
+        g = { name: logical, key: o.key, size: 0, created_at: created, parts: 0 };
+        grouped.set(logical, g);
+      }
+      g.size += o.size;
+      g.parts += 1;
+      if (created < g.created_at) g.created_at = created; // 取最早分卷（第 1 卷）的时间
+    } else {
+      standalone.push({ name, name_display: formatBackupName(name), key: o.key, size: o.size, created_at: created });
+    }
+  }
+  const files = [
+    ...[...grouped.values()].map((g) => ({ ...g, name_display: formatBackupName(g.name) })),
+    ...standalone,
+  ].sort((a, b) => b.name.localeCompare(a.name));
   return c.json({ files });
 });
 

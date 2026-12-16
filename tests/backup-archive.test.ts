@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureSchema, resetSchemaState } from '../src/schema';
 import { createFakeD1, fakeAssets, type FakeD1 } from './helpers/fake-d1';
-import { buildBackupArchive, restoreBackupArchive, formatBackupName, BACKUP_PREFIX, exportTablePages } from '../src/services/backup-core';
+import { buildBackupArchive, restoreBackupArchive, restoreBackupByKey, failStaleRuns, formatBackupName, BACKUP_PREFIX, exportTablePages } from '../src/services/backup-core';
 
 /** 内存 R2Bucket mock（对齐 attachments.test.ts） */
 class FakeBucket {
@@ -23,8 +23,10 @@ class FakeBucket {
     if (!o) return null;
     return { body: new Response(o.bytes.slice(offset, offset + length)).body! };
   }
-  async list(opts?: { prefix?: string }) {
-    const prefix = opts?.prefix ?? '';
+  // 兼容两种调用形态：AttachmentStorage 适配器 list(prefix) 与原生 R2Bucket list({prefix})
+  // ——备份核心按适配器接口调用（前缀为第一个参数），此前只有对象形态导致前缀被无视
+  async list(opts?: { prefix?: string } | string) {
+    const prefix = typeof opts === 'string' ? opts : opts?.prefix ?? '';
     return {
       objects: [...this.store.keys()].filter((k) => k.startsWith(prefix)).map((k) => ({
         key: k, size: this.store.get(k)!.bytes.byteLength, uploaded: new Date(),
@@ -76,8 +78,9 @@ describe('云备份 ZIP 归档包（附件以原始文件入包）', () => {
     expect(r.tables.total).toBeGreaterThan(0);
     expect(r.attachments).toEqual({ total: 1, ok: 1, failed: 0 });
 
-    // 解包校验：db.json 有数据、attachments/ 附件字节一致
-    const obj = await store.get(r.key);
+    // 解包校验：db.json 有数据、attachments/ 附件字节一致（r.key 是逻辑名，实际对象为 part1）
+    const stamp = r.key.slice(BACKUP_PREFIX.length).replace(/\.zip$/, '');
+    const obj = await store.get(`${BACKUP_PREFIX}${stamp}.part1.zip`);
     expect(obj).not.toBeNull();
     const zipBytes = new Uint8Array(await new Response(obj!.body).arrayBuffer());
     const { ZipReader, BlobReader, TextWriter, Uint8ArrayWriter } = await import('@zip.js/zip.js');
@@ -110,7 +113,8 @@ describe('云备份 ZIP 归档包（附件以原始文件入包）', () => {
     ).run();
     const r = await buildBackupArchive(db, store);
     expect(r.status).toBe('succeeded');
-    const zipBytes = new Uint8Array(await new Response((await store.get(r.key)!).body).arrayBuffer());
+    const stamp = r.key.slice(BACKUP_PREFIX.length).replace(/\.zip$/, '');
+    const zipBytes = new Uint8Array(await new Response((await store.get(`${BACKUP_PREFIX}${stamp}.part1.zip`))!.body).arrayBuffer());
 
     // 模拟跨环境：清空存储端附件 → 从归档恢复（全新库）
     store.delete('taozhu/images/attachments/md5xyz.jpg');
@@ -145,12 +149,64 @@ describe('云备份 ZIP 归档包（附件以原始文件入包）', () => {
     resetSchemaState();
     const db2 = await createFakeD1();
     await ensureSchema(db2 as never);
-    // 传 key（不是 bytes）：走 R2 range Reader 随机读，附件逐条写回
-    const out = await restoreBackupArchive(db2, store, r.key);
+    // 传分卷对象 key（不是 bytes）：走 R2 range Reader 随机读，附件逐条写回
+    const stamp = r.key.slice(BACKUP_PREFIX.length).replace(/\.zip$/, '');
+    const out = await restoreBackupArchive(db2, store, `${BACKUP_PREFIX}${stamp}.part1.zip`);
     expect(out.ok).toBe(true);
     expect(out.attachments).toBe(1);
     const restored = await store.get('taozhu/images/attachments/md5key.jpg');
     expect(new Uint8Array(await new Response(restored!.body).arrayBuffer())).toEqual(photo);
+  });
+
+  it('多分卷：附件跨卷（partTargetBytes 小值触发）+ restoreBackupByKey 按 stamp 聚合恢复', async () => {
+    await db.prepare('INSERT INTO clients (id, name) VALUES (?, ?)').bind('c-mp', '多卷店').run();
+    const atts = ['md5mp1', 'md5mp2', 'md5mp3', 'md5mp4'];
+    for (let i = 0; i < atts.length; i++) {
+      const k = `taozhu/images/attachments/${atts[i]}.jpg`;
+      await store.put(k, new Uint8Array(64).fill(i + 1));
+      await db.prepare(
+        "INSERT INTO attachment_refs (id, entity, entity_id, file_key, md5) VALUES (?, 'sale', 's-mp', ?, ?)",
+      ).bind(`sale:s-mp:${k}`, k, atts[i]).run();
+    }
+    // 每卷目标 200 字节：db.json 单独占第 1 卷，附件被切到后续卷（v0.17.542 分卷机制）。
+    // bjStamp 毫秒精度：等 5ms 避免与前一个用例的备份同 stamp（生产中日备份+手动也不会毫秒级相撞）
+    await new Promise((r2) => setTimeout(r2, 5));
+    const r = await buildBackupArchive(db, store, { partTargetBytes: 200 });
+    expect(r.status).toBe('succeeded');
+    const stamp = r.key.slice(BACKUP_PREFIX.length).replace(/\.zip$/, '');
+    const list = await store.list(`${BACKUP_PREFIX}${stamp}`);
+    const parts = list.objects.filter((o) => o.key.includes('.part'));
+    expect(parts.length).toBeGreaterThanOrEqual(2);
+    // 恢复：删光附件与库 → 按逻辑名（{stamp}.zip）聚合恢复全部卷
+    for (const a of atts) store.delete(`taozhu/images/attachments/${a}.jpg`);
+    resetSchemaState();
+    const db2 = await createFakeD1();
+    await ensureSchema(db2 as never);
+    const out = await restoreBackupByKey(db2, store, r.key.slice(BACKUP_PREFIX.length));
+    expect(out.ok).toBe(true);
+    expect(out.attachments).toBe(atts.length);
+    expect(out.total_inserted).toBeGreaterThan(0);
+    for (let i = 0; i < atts.length; i++) {
+      const got = await store.get(`taozhu/images/attachments/${atts[i]}.jpg`);
+      expect(new Uint8Array(await new Response(got!.body).arrayBuffer())).toEqual(new Uint8Array(64).fill(i + 1));
+    }
+    const clients = await db2.prepare("SELECT name FROM clients WHERE id = 'c-mp'").all<{ name: string }>();
+    expect(clients.results[0]?.name).toBe('多卷店');
+  });
+
+  it('failStaleRuns：超 15 分钟的 running 标记失败（卡死自愈），15 分钟内的不动', async () => {
+    const stale = new Date(Date.now() - 20 * 60_000).toISOString();
+    const fresh = new Date().toISOString();
+    await db.prepare(
+      "INSERT INTO backup_runs (id, status, started_at, message, log_text) VALUES ('R-stale', 'running', ?, '', ''), ('R-fresh', 'running', ?, '', '')",
+    ).bind(stale, fresh).run();
+    await failStaleRuns(db);
+    const rows = await db.prepare('SELECT id, status, finished_at FROM backup_runs ORDER BY id').all<{ id: string; status: string; finished_at: string | null }>();
+    const stale1 = rows.results.find((x) => x.id === 'R-stale');
+    const fresh1 = rows.results.find((x) => x.id === 'R-fresh');
+    expect(stale1?.status).toBe('failed');
+    expect(stale1?.finished_at).toBeTruthy();
+    expect(fresh1?.status).toBe('running');
   });
 
   it('formatBackupName 兼容 .zip / .json 后缀与旧格式', () => {
