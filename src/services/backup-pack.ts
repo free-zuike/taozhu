@@ -29,14 +29,16 @@ export class BackupPack {
         if (!key || key.includes('/') || key.startsWith('.') || key.startsWith('..')) {
           return Response.json({ ok: false, error: '非法备份标识' }, { status: 400 });
         }
-        const obj = await store.get(`${BACKUP_PREFIX}${key}`);
-        if (!obj) return Response.json({ ok: false, error: '备份不存在或已被清理' }, { status: 404 });
-        const bytes = new Uint8Array(await new Response(obj.body).arrayBuffer());
-        // 新版 ZIP 归档包 → 解包恢复（db.json + attachments/*）；旧版 JSON 备份 → 直接合并导入
+        const fullKey = `${BACKUP_PREFIX}${key}`;
+        // 新版 ZIP 归档包 → key 交给恢复函数用 R2 range 流式解包（不整包读入内存）；
+        // 旧版 JSON 备份体积小 → 直接读取合并导入
         if (key.endsWith('.zip')) {
-          const r = await restoreBackupArchive(env.DB, store, bytes);
+          const r = await restoreBackupArchive(env.DB, store, fullKey);
           return Response.json({ ...r });
         }
+        const obj = await store.get(fullKey);
+        if (!obj) return Response.json({ ok: false, error: '备份不存在或已被清理' }, { status: 404 });
+        const bytes = new Uint8Array(await new Response(obj.body).arrayBuffer());
         let data: Record<string, Record<string, unknown>[]> | null = null;
         try {
           const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { data?: Record<string, Record<string, unknown>[]> };

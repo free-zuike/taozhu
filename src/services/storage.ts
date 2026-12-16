@@ -20,8 +20,10 @@ export type StorageValue = string | ArrayBuffer | ArrayBufferView | ReadableStre
 export interface AttachmentStorage {
   /** 写入对象（contentType 如 image/jpeg） */
   put(key: string, value: StorageValue, contentType?: string): Promise<void>;
-  /** 读取对象；不存在返回 null */
-  get(key: string): Promise<{ body: ReadableStream; contentType?: string } | null>;
+  /** 读取对象；不存在返回 null（size 供 zip 流式解包等场景使用） */
+  get(key: string): Promise<{ body: ReadableStream; contentType?: string; size: number } | null>;
+  /** 按字节范围读取（zip 随机访问；不把整个对象读进内存） */
+  getRange(key: string, offset: number, length: number): Promise<{ body: ReadableStream } | null>;
   /** 按前缀列出对象（可分页） */
   list(prefix: string, cursor?: string): Promise<AttachmentListResult>;
   /** 删除对象 */
@@ -38,12 +40,18 @@ export class R2Storage implements AttachmentStorage {
     });
   }
 
-  async get(key: string): Promise<{ body: ReadableStream; contentType?: string } | null> {
+  async get(key: string): Promise<{ body: ReadableStream; contentType?: string; size: number } | null> {
     const obj = await this.bucket.get(key);
     if (!obj) return null;
     const headers = new Headers();
     obj.writeHttpMetadata(headers);
-    return { body: obj.body, contentType: headers.get('content-type') ?? undefined };
+    return { body: obj.body, contentType: headers.get('content-type') ?? undefined, size: obj.size };
+  }
+
+  async getRange(key: string, offset: number, length: number): Promise<{ body: ReadableStream } | null> {
+    const obj = await this.bucket.get(key, { range: { offset, length } });
+    if (!obj) return null;
+    return { body: obj.body };
   }
 
   async list(prefix: string, cursor?: string): Promise<AttachmentListResult> {

@@ -18,6 +18,11 @@ class FakeBucket {
     if (!o) return null;
     return new R2TestObject(o.bytes) as unknown as R2ObjectBody;
   }
+  async getRange(key: string, offset: number, length: number) {
+    const o = this.store.get(key);
+    if (!o) return null;
+    return { body: new Response(o.bytes.slice(offset, offset + length)).body! };
+  }
   async list(opts?: { prefix?: string }) {
     const prefix = opts?.prefix ?? '';
     return {
@@ -125,6 +130,27 @@ describe('云备份 ZIP 归档包（附件以原始文件入包）', () => {
     // 数据导入
     const clients = await db2.prepare("SELECT name FROM clients WHERE id = 'c-1'").all<{ name: string }>();
     expect(clients.results[0]?.name).toBe('A店');
+  });
+
+  it('restoreBackupArchive 支持存储端 key：按 range 流式解包（不整包读入）', async () => {
+    await db.prepare('INSERT INTO clients (id, name) VALUES (?, ?)').bind('c-key', 'B店').run();
+    const photo = new Uint8Array([1, 3, 5, 7, 9]);
+    await store.put('taozhu/images/attachments/md5key.jpg', photo);
+    await db.prepare(
+      "INSERT INTO attachment_refs (id, entity, entity_id, file_key, md5) VALUES ('sale:s-key:taozhu/images/attachments/md5key.jpg', 'sale', 's-key', 'taozhu/images/attachments/md5key.jpg', 'md5key')",
+    ).run();
+    const r = await buildBackupArchive(db, store);
+    expect(r.status).toBe('succeeded');
+    store.delete('taozhu/images/attachments/md5key.jpg');
+    resetSchemaState();
+    const db2 = await createFakeD1();
+    await ensureSchema(db2 as never);
+    // 传 key（不是 bytes）：走 R2 range Reader 随机读，附件逐条写回
+    const out = await restoreBackupArchive(db2, store, r.key);
+    expect(out.ok).toBe(true);
+    expect(out.attachments).toBe(1);
+    const restored = await store.get('taozhu/images/attachments/md5key.jpg');
+    expect(new Uint8Array(await new Response(restored!.body).arrayBuffer())).toEqual(photo);
   });
 
   it('formatBackupName 兼容 .zip / .json 后缀与旧格式', () => {

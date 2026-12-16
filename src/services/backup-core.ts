@@ -399,17 +399,63 @@ export async function buildBackupArchive(
   };
 }
 
-/// 从 ZIP 归档包恢复：解包 → db.json 合并导入 D1 → attachments/* 写回存储端（key 与引用表一致）
+/// 从 ZIP 归档包恢复：解包 → db.json 合并导入 D1 + attachments/* 写回存储端（key 与引用表一致）。
+/// source 为存储端 key 时用 R2 range 随机读（ZipReader 只读中央目录/条目片段，不把整个 zip
+/// 读进内存）；为 Uint8Array 时走内存 Blob（测试/旧调用）。附件逐条读出即写回，不累积全部附件。
 export async function restoreBackupArchive(
   db: D1Database,
   store: AttachmentStorage,
-  zipBytes: Uint8Array,
-): Promise<{ ok: boolean; error?: string; report?: Record<string, { inserted: number; skipped: number }>; total_inserted?: number; attachments?: number }> {
+  source: Uint8Array | string,
+): Promise<{ ok: boolean; error?: string; report?: Record<string, { inserted: number; skipped: number }>; total_inserted?: number; attachments?: number; attachment_failures?: number; warning?: string }> {
   const { ZipReader, BlobReader, TextWriter, Uint8ArrayWriter } = await import('@zip.js/zip.js');
   let data: Record<string, Record<string, unknown>[]> | null = null;
-  const attachmentFiles: Array<{ path: string; bytes: Uint8Array }> = [];
+  let restored = 0;
+  let attachmentFailures = 0;
   try {
-    const reader = new ZipReader(new BlobReader(new Blob([zipBytes])));
+    let reader: InstanceType<typeof ZipReader>;
+    if (typeof source === 'string') {
+      const obj = await store.get(source);
+      if (!obj) return { ok: false, error: '备份不存在或已被清理' };
+      // 自定义随机读 Reader：zip.js 解析中央目录/条目时按需读取字节范围，内存只保留当前块
+      const readRange = async (index: number, length: number): Promise<Uint8Array> => {
+        const part = await store.getRange(source, index, length);
+        if (!part) throw new Error('备份读取失败');
+        return new Uint8Array(await new Response(part.body).arrayBuffer());
+      };
+      const rangeReader = {
+        size: obj.size,
+        readUint8Array: readRange,
+        // zip.js 解压条目时用 createReadable 拉流；默认实现不存在，需按 range 分块输出
+        createReadable(options?: { offset?: number; size?: number; chunkSize?: number }): ReadableStream<Uint8Array> {
+          const start = options?.offset ?? 0;
+          const end = Math.min(obj.size, start + (options?.size ?? obj.size));
+          const chunk = Math.max(64 * 1024, options?.chunkSize ?? 256 * 1024);
+          let pos = start;
+          return new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (pos >= end) {
+                controller.close();
+                return;
+              }
+              try {
+                const bytes = await readRange(pos, Math.min(chunk, end - pos));
+                if (bytes.length === 0) {
+                  controller.close();
+                  return;
+                }
+                controller.enqueue(bytes);
+                pos += bytes.length;
+              } catch (e) {
+                controller.error(e);
+              }
+            },
+          });
+        },
+      };
+      reader = new ZipReader(rangeReader as never);
+    } else {
+      reader = new ZipReader(new BlobReader(new Blob([source])));
+    }
     const entries = await reader.getEntries();
     for (const entry of entries) {
       const e = entry as { filename: string; getData(w: unknown): Promise<unknown> };
@@ -418,25 +464,24 @@ export async function restoreBackupArchive(
         const parsed = JSON.parse(text) as { data?: Record<string, Record<string, unknown>[]> };
         data = parsed.data ?? null;
       } else if (e.filename.startsWith('attachments/')) {
+        // 逐条读→立即写回：不把几百个附件同时留在 DO 内存（此前 restore 也会 OOM）
         const bytes = await e.getData(new Uint8ArrayWriter()) as Uint8Array;
-        attachmentFiles.push({ path: e.filename.slice('attachments/'.length), bytes });
+        const path = e.filename.slice('attachments/'.length);
+        try {
+          await store.put(path, bytes, 'application/octet-stream');
+          restored++;
+        } catch (_) {
+          attachmentFailures++;
+        }
       }
     }
     await reader.close();
-  } catch {
+  } catch (e) {
+    console.error('[taozhu] restore zip failed', e);
     return { ok: false, error: '备份文件内容损坏（无法解包）' };
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return { ok: false, error: '备份文件缺少 db.json' };
-  }
-  // 附件写回存储端（key 即 attachment_refs.file_key，引用行在 db.json 里恢复后直接可用）
-  let restored = 0;
-  let attachmentFailures = 0;
-  for (const f of attachmentFiles) {
-    try {
-      await store.put(f.path, f.bytes, 'application/octet-stream');
-      restored++;
-    } catch (_) { attachmentFailures++; }
   }
   const { report, total_inserted } = await importBackupData(db, data);
   // 数据已写入但附件缺失是静默的不一致（引用行在、文件不在）；必须显式返回失败数与警告
