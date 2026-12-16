@@ -30,10 +30,11 @@ void main() {
         ),
       ),
     ));
-    // 点输入框弹键盘
+    // 点输入框弹键盘（弹层标题跟随初始值：空→（空），有值→原值）
     await tester.tap(find.byType(TextField));
     await tester.pumpAndSettle();
-    expect(find.text('当前值：（空）'), findsOneWidget, reason: '键盘弹层应打开');
+    final expectHeader = '当前值：${controller.text.isEmpty ? '（空）' : controller.text}';
+    expect(find.text(expectHeader), findsOneWidget, reason: '键盘弹层应打开');
   }
 
   testWidgets('数字+小数点输入，确定写回 controller 并回调 onChanged', (tester) async {
