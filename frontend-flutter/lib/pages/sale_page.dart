@@ -22,6 +22,7 @@ import '../utils/biz_date.dart';
 import '../widgets/date_field.dart';
 import '../widgets/center_sheet.dart';
 import '../widgets/number_pad_field.dart';
+import '../widgets/suggest_tile.dart';
 import 'attachment_viewer.dart';
 import 'router.dart';
 
@@ -86,13 +87,8 @@ class _SalePageState extends State<SalePage> {
   /// 商品输入联想：当前联想行 + 候选（输入包含匹配，最多 6 条；点击选择后清空）
   _Row? _suggestFor;
   List<_ItemOption> _suggests = [];
-  /// 点输入框外部后延迟收起联想列表：手指按下候选时取消，避免"按住稍久/列表随键盘移动"
-  /// 导致候选先消失、点击落空（用户反馈自动匹配商品点不上）
+  /// 点输入框外部后延迟收起联想列表（候选面板属 TextFieldTapRegion，点它不会触发这里）
   Timer? _suggestClearTimer;
-  /// 候选上的原始指针手势：点候选时输入法/焦点变化会吞掉 InkWell 的 onTap（首次联想点不上、
-  /// 重新输入后点得上），这里用 pointer down/up 自己判定并选中，绕开输入法焦点与布局变化。
-  Offset? _suggestDownAt;
-  bool _suggestDragged = false;
   // 商品下拉菜单项缓存：行组件不再每次 build 重建 items（目录大时明显降卡顿）
   List<DropdownMenuItem<String>> _itemMenus = [];
   String? _clientId;
@@ -804,11 +800,10 @@ class _SalePageState extends State<SalePage> {
 
   /// 选中某条联想候选：pointer up 与 InkWell.onTap 双通道都调这里，
   /// 先清空联想列表再读价格，重复调用有幂等保护（不会被后到的 onTap 二次触发）。
-  Future<void> _pickSuggestAt(_Row row, int si) async {
-    if (_suggestFor != row || si < 0 || si >= _suggests.length) return;
-    final opt = _suggests[si];
+  /// 候选对象在按下时已锁定（SuggestTile），按住期间列表刷新/重排也不会选错。
+  Future<void> _pickSuggest(_Row row, _ItemOption opt) async {
+    if (_suggestFor != row) return;
     _suggestClearTimer?.cancel();
-    _suggestDownAt = null;
     setState(() {
       _suggestFor = null;
       _suggests = const [];
@@ -2285,10 +2280,9 @@ double _fifoCost(
                   decoration: _fieldDec(label: '商品名称（可输入或选择）'),
                   onChanged: (v) => _onNameChanged(row, v),
                   onTapOutside: (_) {
-                    // 手指正按在候选上：不要启动收起定时器（否则按住稍久列表先消失，点击落空）
-                    if (_suggestDownAt != null) return;
+                    // 候选面板已包 TextFieldTapRegion，点候选不会走到这里；这里只处理真正的"点外部"
                     _suggestClearTimer?.cancel();
-                    _suggestClearTimer = Timer(const Duration(milliseconds: 600), () {
+                    _suggestClearTimer = Timer(const Duration(milliseconds: 150), () {
                       if (mounted && _suggestFor == row) {
                         setState(() {
                           _suggestFor = null;
@@ -2348,62 +2342,16 @@ double _fifoCost(
             const SizedBox(height: 6),
             Padding(
               padding: const EdgeInsets.only(left: 44),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: c.card,
-                  border: Border.all(color: c.primary.withOpacity(0.35)),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var si = 0; si < _suggests.length; si++)
-                      Listener(
-                        // 原始指针判定：输入法/焦点变化会把 InkWell.onTap 吞掉（首次联想点不上，
-                        // 重新输入后再点才行）；pointer down/up 不参与手势竞争，抬起即选中。
-                        behavior: HitTestBehavior.opaque,
-                        onPointerDown: (e) {
-                          _suggestClearTimer?.cancel();
-                          _suggestDownAt = e.position;
-                          _suggestDragged = false;
-                        },
-                        onPointerMove: (e) {
-                          final d = _suggestDownAt;
-                          if (d != null && (e.position - d).distance > 8) _suggestDragged = true;
-                        },
-                        onPointerUp: (_) {
-                          final dragged = _suggestDragged;
-                          _suggestDownAt = null;
-                          _suggestDragged = false;
-                          if (!dragged) unawaited(_pickSuggestAt(row, si));
-                        },
-                        onPointerCancel: (_) {
-                          _suggestDownAt = null;
-                          _suggestDragged = false;
-                        },
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(10),
-                          onTap: () => unawaited(_pickSuggestAt(row, si)),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                            child: Row(children: [
-                              Icon(Icons.inventory_2_outlined, size: 14, color: c.primary.withOpacity(0.8)),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(_suggests[si].name,
-                                    style: TextStyle(fontSize: 13, color: c.textMain),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                              ),
-                              if (_suggests[si].category.isNotEmpty)
-                                Text(_suggests[si].category,
-                                    style: TextStyle(fontSize: 11, color: c.textSub)),
-                            ]),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+              child: SuggestPanel(
+                children: [
+                  for (final opt in _suggests)
+                    SuggestTile(
+                      key: ValueKey(opt.id),
+                      title: opt.name,
+                      subtitle: opt.category,
+                      onPick: () => _pickSuggest(row, opt),
+                    ),
+                ],
               ),
             ),
           ],

@@ -64,7 +64,7 @@
           <text class="del mi" @click="rows.splice(i, 1)">&#xe872;</text>
         </view>
         <view v-if="suggest && suggest.i === i && suggest.list.length" class="sug-list">
-          <view v-for="(s, si) in suggest.list" :key="s.id" class="sug-item" @touchstart.stop.prevent="pickSuggest(i, s)">
+          <view v-for="(s, si) in suggest.list" :key="s.id" class="sug-item" @touchstart.stop.prevent="pickSuggest(i, s)" @mousedown.prevent.stop="pickSuggest(i, s)">
             <text class="sug-name">{{ s.name }}</text>
             <text v-if="s.count_unit" class="sug-cat">{{ s.count_unit }}</text>
           </view>

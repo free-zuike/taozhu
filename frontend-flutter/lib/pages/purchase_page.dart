@@ -21,6 +21,7 @@ import '../utils/biz_date.dart';
 import '../widgets/date_field.dart';
 import '../widgets/center_sheet.dart';
 import '../widgets/number_pad_field.dart';
+import '../widgets/suggest_tile.dart';
 import 'attachment_viewer.dart';
 import 'router.dart';
 
@@ -68,6 +69,8 @@ class _PurchasePageState extends State<PurchasePage> {
   /// 商品输入联想：当前联想行 + 候选（输入包含匹配，最多 6 条；点击选择后清空）
   _PRow? _suggestFor;
   List<Map<String, dynamic>> _suggests = [];
+  /// 点输入框外部后延迟收起联想列表（候选面板属 TextFieldTapRegion，点它不会触发这里）
+  Timer? _suggestClearTimer;
   bool _isStaff = false; // 店员不可见进价（进货价手填）
   /// 初始空行必须预生成 rowId（否则首行保存后无行 id，历史页长按删除会误判为整单）
   late final List<_PRow> _rows = [_newPRow()];
@@ -113,6 +116,7 @@ class _PurchasePageState extends State<PurchasePage> {
 
   @override
   void dispose() {
+    _suggestClearTimer?.cancel();
     _dateCtrl.dispose();
     _noteCtrl.dispose();
     for (final r in _rows) {
@@ -471,6 +475,19 @@ class _PurchasePageState extends State<PurchasePage> {
       }
       if (_rows.isEmpty) _rows.add(_newPRow());
       if (skipped > 0) toast(context, '该日 $skipped 条商品已删除或价格停用，保存后将移除');
+    });
+  }
+
+  /// 选中某条联想候选：pointer up 与 InkWell.onTap 双通道都调这里，
+  /// 先清空联想列表再关联，重复调用有幂等保护（不会被后到的 onTap 二次触发）。
+  /// 候选对象在按下时已锁定（SuggestTile），按住期间列表刷新/重排也不会选错。
+  void _pickSuggest(_PRow row, Map<String, dynamic> opt) {
+    if (_suggestFor != row) return;
+    _suggestClearTimer?.cancel();
+    _selectItem(row, opt);
+    setState(() {
+      _suggestFor = null;
+      _suggests = const [];
     });
   }
 
@@ -1671,8 +1688,9 @@ class _PurchasePageState extends State<PurchasePage> {
                   decoration: _fieldDec(label: '商品名称（可输入或选择）'),
                   onChanged: (v) => _onNameChanged(row, v),
                   onTapOutside: (_) {
-                    // 延迟清空：候选 onTap（抬起）在此回调之后触发，立即清空会让点击不填入
-                    Future.delayed(const Duration(milliseconds: 150), () {
+                    // 候选面板已包 TextFieldTapRegion，点候选不会走到这里；这里只处理真正的"点外部"
+                    _suggestClearTimer?.cancel();
+                    _suggestClearTimer = Timer(const Duration(milliseconds: 150), () {
                       if (mounted && _suggestFor == row) {
                         setState(() {
                           _suggestFor = null;
@@ -1711,45 +1729,16 @@ class _PurchasePageState extends State<PurchasePage> {
             const SizedBox(height: 6),
             Padding(
               padding: const EdgeInsets.only(left: 44),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: c.card,
-                  border: Border.all(color: c.primary.withOpacity(0.35)),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var si = 0; si < _suggests.length; si++)
-                      InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () {
-                          final opt = _suggests[si]; // 先取局部引用：onTapOutside 延迟清空前仍有效
-                          _selectItem(row, opt);
-                          setState(() {
-                            _suggestFor = null;
-                            _suggests = const [];
-                          });
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                          child: Row(children: [
-                            Icon(Icons.inventory_2_outlined, size: 14, color: c.primary.withOpacity(0.8)),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text('${_suggests[si]['name'] ?? ''}',
-                                  style: TextStyle(fontSize: 13, color: c.textMain),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
-                            ),
-                            if ('${_suggests[si]['category'] ?? ''}'.isNotEmpty)
-                              Text('${_suggests[si]['category']}',
-                                  style: TextStyle(fontSize: 11, color: c.textSub)),
-                          ]),
-                        ),
-                      ),
-                  ],
-                ),
+              child: SuggestPanel(
+                children: [
+                  for (final opt in _suggests)
+                    SuggestTile(
+                      key: ValueKey('${opt['id']}'),
+                      title: '${opt['name'] ?? ''}',
+                      subtitle: '${opt['category'] ?? ''}',
+                      onPick: () async => _pickSuggest(row, opt),
+                    ),
+                ],
               ),
             ),
           ],
