@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show kTouchSlop;
 import 'package:flutter/material.dart';
 
 import '../theme.dart';
@@ -69,7 +70,9 @@ class _SuggestTileState extends State<SuggestTile> {
       },
       onPointerMove: (e) {
         final d = _downAt;
-        if (d != null && (e.position - d).distance > 8) _dragged = true;
+        // 阈值与 Flutter 触摸滑动常量对齐：Flutter 仍判定为点击的抖动范围内都算点选，
+        // 超过才视为滚动（此前 8px 偏小，手指微抖会漏掉 pointer-up 通道）
+        if (d != null && (e.position - d).distance > kTouchSlop) _dragged = true;
       },
       onPointerUp: (_) {
         final pick = _pressed;

@@ -752,6 +752,11 @@ class _SalePageState extends State<SalePage> {
   }
 
   Future<void> _selectItemRecent(_Row row, _ItemOption item) async {
+    // 先写入商品身份（itemId + 规范名称）：下面的最近成交价/等级价分支只覆盖价格与单位，
+    // 不先写身份会出现「点了候选列表收起、名字还是半截输入、itemId 为空」
+    // （v0.17.529 把候选点击从 _selectItem 换成 _selectItemRecent 时丢的回归）
+    row.itemId = item.id;
+    row.nameCtrl.text = item.name;
     try {
       final rows = await LocalDb.getAll('sale_items');
       final sales = await LocalDb.getAll('sales');
@@ -794,7 +799,10 @@ class _SalePageState extends State<SalePage> {
       }
     } catch (_) {}
     // 无该店铺最近成交（或价格无效）→ 等级价（该店铺价格组对应该商品售价）
-    if (await _applyGroupPrice(row, item)) return;
+    if (await _applyGroupPrice(row, item)) {
+      unawaited(_applyCostByOrder(row, item));
+      return;
+    }
     _selectItem(row, item);
   }
 
