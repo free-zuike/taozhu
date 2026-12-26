@@ -1,6 +1,7 @@
 /** 店铺列表契约测试：锁定 GET /clients 响应字段
  *  sale_count / payment_count / first_book_date 由已全量加载的 sale_items/payments 在 JS 侧派生
- *  （非每店铺 3 个相关子查询）。回归防止改回冗余子查询，或破坏字段契约。 */
+ *  （非每店铺 3 个相关子查询）。回归防止改回冗余子查询，或破坏字段契约。
+ *  first_book_date = 该店出货/收款最早日期（与 App 本地聚合、/stats/years 同口径）。 */
 import { beforeEach, describe, expect, it } from 'vitest';
 import app from '../src/index';
 import { ensureSchema, resetSchemaState } from '../src/schema';
@@ -87,12 +88,29 @@ describe('店铺列表契约', () => {
     // 仅本店铺的 2 条出货行 / 2 条收款被计入（另一条属 other-client 不计入）
     expect(client.sale_count).toBe(2);
     expect(client.payment_count).toBe(2);
-    // first_book_date = 本店铺出货行中最早的日期（2026-11-01）
+    // first_book_date = 本店铺出货/收款中最早的日期（首笔出货 2026-11-01 早于收款）
     expect(client.first_book_date).toBe('2026-11-01');
     // sales_total = Σamount（20+5），paid_total = Σ(amount+waived)（(10+0)+(5+2)）
     expect(client.sales_total).toBe(25);
     expect(client.paid_total).toBe(17);
     // debt = 25 - 17 = 8（逐笔舍入口径，整数无进位）
     expect(client.debt).toBe(8);
+  });
+
+  it('收款早于首笔出货时 first_book_date 取收款日期（只收款的店也有记账起始）', async () => {
+    const cRes = await call(env, 'POST', '/api/v1/clients', token, { name: '只收款店' });
+    const { id } = (await cRes.json()) as { id: string };
+    const pay = (pid: string, cid: string, date: string) =>
+      env.DB.prepare('INSERT INTO payments (id, client_id, happened_at, amount, waived) VALUES (?, ?, ?, ?, ?)')
+        .bind(pid, cid, `${date}T10:00:00Z`, 10, 0).run();
+    await pay('pay-early', id, '2016-03-08');
+    await env.DB.prepare('INSERT INTO items (id, name, category, category_id, deleted_at) VALUES (?, ?, ?, ?, ?)')
+      .bind('item-pay-only', '商品B', '', null, null).run();
+    await env.DB.prepare('INSERT INTO sale_items (id, sale_id, item_id, client_id, unit, quantity, sale_price, cost_price, amount, happened_at, sync_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind('si-later', 'sale-later', 'item-pay-only', id, '斤', 1, 20, 0, 20, '2026-11-01T10:00:00Z', 'sk-si-later').run();
+
+    const res = await call(env, 'GET', '/api/v1/clients', token);
+    const data = (await res.json()) as { clients: Array<{ id: string; first_book_date: string }> };
+    expect(data.clients.find((c) => c.id === id)!.first_book_date).toBe('2016-03-08');
   });
 });

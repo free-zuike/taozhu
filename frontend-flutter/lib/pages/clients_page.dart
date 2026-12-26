@@ -193,7 +193,8 @@ class _ClientsPageState extends State<ClientsPage> {
   /// 各店欠款（原生本地计算 map；Web 直接用服务端字段）
   Map<String, double> _clientDebt = {};
 
-  /// 各店第一笔记账日期（原生本地聚合：本地镜像缺 first_book_date 字段，服务端 /clients 才有）
+  /// 各店第一笔记账日期（原生本地聚合）：店铺行里缓存的 first_book_date 是上次拉 /clients
+  /// 时的服务端旧值，改了某笔记录日期后不会自动更新，因此展示/天数都以本地聚合为准
   Map<String, String> _clientFirstDate = {};
 
   double _debt(Map<String, dynamic> c) {
@@ -628,9 +629,12 @@ class _ClientsPageState extends State<ClientsPage> {
                                 ),
                               ],
                             ),
-                            if ('${c['first_book_date'] ?? ''}'.isNotEmpty) ...[
+                            if (_firstDateOf(c).isNotEmpty) ...[
                               const SizedBox(height: 6),
-                              Text('记账起始 ${c['first_book_date']}',
+                              // 与「记账天数」同源：原生本地聚合优先（含本地未同步/刚改日期的记录），
+                              // 不直接读店铺行里缓存的 first_book_date（上次拉 /clients 时的旧值，
+                              // 改了某笔日期后不会自动更新 → 显示的"最早记录"落后于实际）
+                              Text('记账起始 ${_firstDateOf(c)}',
                                   style: TextStyle(fontSize: 11, color: _c.textSub)),
                             ],
                           ],

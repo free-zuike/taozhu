@@ -102,6 +102,13 @@ async function compute(db: D1Database, money: RoundingConfig, core: Awaited<Retu
     paidMap.set(x.client_id, (paidMap.get(x.client_id) ?? 0) + rounded);
     paidRawMap.set(x.client_id, (paidRawMap.get(x.client_id) ?? 0) + raw);
     payCountMap.set(x.client_id, (payCountMap.get(x.client_id) ?? 0) + 1);
+    // 记账起始=该店出货/收款最早日期（与 App 本地聚合、/stats/years 口径一致）：
+    // 只算出货行会漏掉"只收款没出货"的店，以及收款早于首笔出货的情况
+    const d = (x.happened_at ?? '').slice(0, 10);
+    if (d) {
+      const cur = firstBookMap.get(x.client_id);
+      if (!cur || d < cur) firstBookMap.set(x.client_id, d);
+    }
   }
 
   const client_stats: ClientStat[] = [...new Set([...byClient.keys(), ...paidMap.keys()])].map((id) => {
