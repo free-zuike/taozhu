@@ -232,6 +232,39 @@ class SyncService {
           if (e.isNotEmpty && i.isNotEmpty && f.isNotEmpty) tombstones.add('$e/$i/${f.split('/').last}');
         }
       } catch (_) {}
+      // 墓碑重试（自愈）：服务器 in-use 仍列出墓碑三元组 = 本地已删但云端引用没删掉
+      // （旧版删除变更带重构的新格式 key，匹配不到服务器旧格式引用行 → 0 行删除仍回 204，
+      //  客户端以为删成功→墓碑永不清：本地少 2 条 / 服务器多 2 条永远对不上，清理页也无孤儿可清）。
+      // 仅新鲜列表判定；用服务器返回的真实 key + entity/id 重入队删除（已有同 key 待推则跳过防刷屏）。
+      if (inUseFresh) {
+        final pendingDel = <String>{};
+        try {
+          for (final x in await LocalDb.getPendingChanges()) {
+            if ('${x['entity_type'] ?? ''}' == 'attachment' && '${x['action'] ?? ''}' == 'delete') {
+              pendingDel.add('${x['entity_sync_id'] ?? ''}');
+            }
+          }
+        } catch (_) {}
+        for (final a in inUse) {
+          final e = '${a['entity'] ?? ''}';
+          final i = '${a['id'] ?? ''}';
+          final file = '${a['file'] ?? ''}'.split('/').last;
+          if (e.isEmpty || i.isEmpty || file.isEmpty) continue;
+          if (!tombstones.contains('$e/$i/$file')) continue;
+          final key = '${a['key'] ?? ''}'.isNotEmpty ? '${a['key']}' : 'taozhu/images/attachments/$file';
+          if (pendingDel.contains(key)) continue;
+          try {
+            await enqueueChange(
+              entityType: 'attachment',
+              entitySyncId: key,
+              action: 'delete',
+              payload: {'file_key': key, 'entity': e, 'id': i},
+            );
+            pendingDel.add(key);
+            appLog('sync', '墓碑附件云端仍残留，重入队删除：$e/$i/$file', level: 'info');
+          } catch (_) {}
+        }
+      }
       // 持久化在用三元组：本地 attachment_refs store（每次同步全量刷新，删除的引用随之消失）
       // key=服务器真实 file_key（新旧格式都可能：旧格式化含实体段、新格式 md5-only）——
       // 删除时按真实 key 匹配服务器引用行（重构的新格式 key 匹配不到旧格式存量行）

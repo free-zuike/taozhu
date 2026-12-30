@@ -390,6 +390,9 @@ salesRouter.patch('/:id', adminOnly(), async (c) => {
     batch.push(c.env.DB.prepare('UPDATE sale_items SET note = ? WHERE sale_id = ?').bind(body.note.trim() ?? '', id));
   }
   let total: number;
+  // 编辑重建明细换掉/移除的旧行 id：batch 提交后走 deleteEntityAttachments 清理其行级附件引用
+  //（引用驱动 + 零引用 R2 回收 + attachment 删除变更进流；此前只在 batch 里裸删引用行）
+  const removedLineIds: string[] = [];
   if (body?.items !== undefined) {
     const items = body.items;
     if (!Array.isArray(items) || items.length === 0) return c.json({ error: '请至少添加一种商品' }, 400);
@@ -500,17 +503,19 @@ salesRouter.patch('/:id', adminOnly(), async (c) => {
         );
       }
     }
-    // 重建换 id 的行：旧行 sale_item 附件引用残留（服务器多计）→ 级联清理（引用驱动：行没了引用即删）
+    // 重建换 id 的行：记下要清附件引用的旧行 id（batch 后统一清：引用+零引用 R2+变更流）
     const keep = new Set(newLineIds);
     for (const lid of oldLineIds) {
-      if (keep.has(lid)) continue;
-      batch.push(c.env.DB.prepare('DELETE FROM attachment_refs WHERE entity = ? AND entity_id = ?').bind('sale_item', lid));
+      if (!keep.has(lid)) removedLineIds.push(lid);
     }
   } else {
     const tot = await c.env.DB.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM sale_items WHERE sale_id = ?').bind(id).first<{ total: number }>();
     total = tot?.total ?? 0;
   }
   await c.env.DB.batch(batch);
+  for (const lid of removedLineIds) {
+    try { await deleteEntityAttachments(c.env, 'sale_item', lid); } catch (_) {}
+  }
   await recordChange(c.env.DB, { entity_type: 'sale', entity_sync_id: id, payload: await buildPayload(c.env.DB, 'sale', id), updated_by_username: c.get('user').username });
   await recordAudit(c.env.DB, {
     username: c.get('user').username, action: 'update', entity_type: 'sale', entity_id: id,

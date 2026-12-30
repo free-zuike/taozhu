@@ -1051,6 +1051,157 @@ describe('附件删除走同步变更流（引用变更流驱动：本地删 →
     expect(refs?.n ?? 0).toBe(0);
     expect((await call(env, 'GET', `/api/v1/attachments/${up.key}`, token)).status).toBe(404);
   });
+
+  it('出货整单聚合 upsert 换掉旧行：旧行行级附件引用清理 + 零引用 R2 回收', async () => {
+    await call(env, 'POST', '/api/v1/clients', token, { name: '店A' });
+    const clients = (await (await call(env, 'GET', '/api/v1/clients', token)).json()) as { clients: Array<{ id: string }> };
+    await call(env, 'POST', '/api/v1/items', token, {
+      name: '白菜', prices: [{ unit: '斤', purchase_price: 2, sale_price: 2.5 }],
+    });
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ id: string; prices: Array<{ id: string }> }>;
+    };
+    const sale = await call(env, 'POST', '/api/v1/sales', token, {
+      client_id: clients.clients[0].id, happened_at: '2026-03-01',
+      items: [{ price_id: items.items[0].prices[0].id, quantity: 1 }],
+    });
+    const saleId = ((await sale.json()) as { id: string }).id;
+    const line = await (env.DB as FakeD1).prepare('SELECT id FROM sale_items WHERE sale_id = ?').bind(saleId).first<{ id: string }>();
+    const oldLineId = line!.id;
+    // 行级凭证（附件挂在旧明细行）
+    const up = (await (await call(env, 'POST', `/api/v1/attachments?entity=sale_item&id=${oldLineId}`, token, photoForm(), true)).json()) as { key: string };
+    // 整单聚合 upsert：明细整体替换换新行 id（旧行被删）——旧行行级引用必须一并清理
+    const push = await call(env, 'POST', '/api/v1/sync/push', token, {
+      device_id: 'dev-agg',
+      changes: [{
+        entity_type: 'sale', entity_sync_id: saleId, action: 'upsert', updated_at: new Date().toISOString(),
+        payload: {
+          id: saleId, client_id: clients.clients[0].id, happened_at: '2026-03-01', note: '', total: 2.5,
+          items: [{ id: 'si-agg-new', item_id: items.items[0].id, unit: '斤', quantity: 1, sale_price: 2.5, cost_price: 2, amount: 2.5, happened_at: '2026-03-01', note: '' }],
+        },
+      }],
+    });
+    expect(((await push.json()) as { accepted: number }).accepted).toBe(1);
+    // 旧行引用已清、R2 文件零引用回收、in-use 不再下发
+    const left = await (env.DB as FakeD1).prepare("SELECT COUNT(*) AS n FROM attachment_refs WHERE entity = 'sale_item'").first<{ n: number }>();
+    expect(left?.n ?? 0).toBe(0);
+    expect(await env.BUCKET.get(up.key)).toBeNull();
+    const inUse = await (await call(env, 'GET', '/api/v1/attachments/in-use', token)).json() as { attachments: Array<{ key: string }> };
+    expect(inUse.attachments.some((a) => a.key === up.key)).toBe(false);
+  });
+
+  it('进货整单聚合 upsert 换掉旧行：旧行 purchase_item 行级附件引用同样清理', async () => {
+    await call(env, 'POST', '/api/v1/items', token, {
+      name: '白菜', prices: [{ unit: '斤', purchase_price: 2, sale_price: 2.5 }],
+    });
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ id: string; prices: Array<{ id: string }> }>;
+    };
+    const purchase = await call(env, 'POST', '/api/v1/purchases', token, {
+      happened_at: '2026-03-02',
+      items: [{ price_id: items.items[0].prices[0].id, quantity: 5 }],
+    });
+    const purchaseId = ((await purchase.json()) as { id: string }).id;
+    const line = await (env.DB as FakeD1).prepare('SELECT id FROM purchase_items WHERE purchase_id = ?').bind(purchaseId).first<{ id: string }>();
+    const oldLineId = line!.id;
+    const up = (await (await call(env, 'POST', `/api/v1/attachments?entity=purchase_item&id=${oldLineId}`, token, photoForm(), true)).json()) as { key: string };
+    const push = await call(env, 'POST', '/api/v1/sync/push', token, {
+      device_id: 'dev-agg',
+      changes: [{
+        entity_type: 'purchase', entity_sync_id: purchaseId, action: 'upsert', updated_at: new Date().toISOString(),
+        payload: {
+          id: purchaseId, happened_at: '2026-03-02', note: '', total: 10,
+          items: [{ id: 'pi-agg-new', item_id: items.items[0].id, unit: '斤', quantity: 5, purchase_price: 2, amount: 10, happened_at: '2026-03-02', note: '' }],
+        },
+      }],
+    });
+    expect(((await push.json()) as { accepted: number }).accepted).toBe(1);
+    const left = await (env.DB as FakeD1).prepare("SELECT COUNT(*) AS n FROM attachment_refs WHERE entity = 'purchase_item'").first<{ n: number }>();
+    expect(left?.n ?? 0).toBe(0);
+    expect(await env.BUCKET.get(up.key)).toBeNull();
+  });
+
+  it('in-use 自愈清理悬空行级引用：>24h 且非回收站的清掉；新鲜引用与回收站行保留', async () => {
+    const db = env.DB as FakeD1;
+    const oldKey = 'taozhu/images/attachments/oldghost.jpg';
+    const freshKey = 'taozhu/images/attachments/freshghost.jpg';
+    const trashKey = 'taozhu/images/attachments/trashghost.jpg';
+    await env.BUCKET.put(oldKey, new Uint8Array([1, 2, 3]));
+    await env.BUCKET.put(freshKey, new Uint8Array([4, 5, 6]));
+    await env.BUCKET.put(trashKey, new Uint8Array([7, 8, 9]));
+    // ① 悬空且超过 24h（旧行已被换掉残留）→ 应清理
+    await db.prepare(
+      "INSERT INTO attachment_refs (id, entity, entity_id, file_key, md5, created_at) VALUES (?, 'sale_item', 'ghost-old', ?, 'oldghost', '2020-01-01T00:00:00.000Z')",
+    ).bind(`sale_item:ghost-old:${oldKey}`, oldKey).run();
+    // ② 悬空但刚创建（附件先上传、行记录随后 push 的窗口）→ 24h 宽限期保护
+    await db.prepare(
+      "INSERT INTO attachment_refs (id, entity, entity_id, file_key, md5) VALUES (?, 'sale_item', 'ghost-fresh', ?, 'freshghost')",
+    ).bind(`sale_item:ghost-fresh:${freshKey}`, freshKey).run();
+    // ③ 回收站快照里还有该行（作废单等待恢复，凭证要回来）→ 保留
+    await db.prepare(
+      "INSERT INTO voided_orders (id, entity_type, payload, reason, client_id, total, voided_at, voided_by) VALUES ('tr-1', 'sale', ?, '', 'c1', 0, '2026-01-01T00:00:00.000Z', 'boss')",
+    ).bind(JSON.stringify({ id: 's-ghost', items: [{ id: 'ghost-trashed' }] })).run();
+    await db.prepare(
+      "INSERT INTO attachment_refs (id, entity, entity_id, file_key, md5, created_at) VALUES (?, 'sale_item', 'ghost-trashed', ?, 'trashghost', '2020-01-01T00:00:00.000Z')",
+    ).bind(`sale_item:ghost-trashed:${trashKey}`, trashKey).run();
+
+    const inUse = await (await call(env, 'GET', '/api/v1/attachments/in-use', token)).json() as {
+      attachments: Array<{ key: string }>;
+    };
+    // ① 引用行已删、R2 零引用回收、in-use 不列出
+    const gone = await db.prepare("SELECT COUNT(*) AS n FROM attachment_refs WHERE entity_id = 'ghost-old'").first<{ n: number }>();
+    expect(gone?.n ?? 0).toBe(0);
+    expect(await env.BUCKET.get(oldKey)).toBeNull();
+    expect(inUse.attachments.some((a) => a.key === oldKey)).toBe(false);
+    // ② 新鲜悬空引用保留
+    const fresh = await db.prepare("SELECT COUNT(*) AS n FROM attachment_refs WHERE entity_id = 'ghost-fresh'").first<{ n: number }>();
+    expect(fresh?.n ?? 0).toBe(1);
+    expect(await env.BUCKET.get(freshKey)).not.toBeNull();
+    // ③ 回收站行保留
+    const trashed = await db.prepare("SELECT COUNT(*) AS n FROM attachment_refs WHERE entity_id = 'ghost-trashed'").first<{ n: number }>();
+    expect(trashed?.n ?? 0).toBe(1);
+    expect(await env.BUCKET.get(trashKey)).not.toBeNull();
+    expect(inUse.attachments.some((a) => a.key === trashKey)).toBe(true);
+  });
+
+  it('删除附件 key 命中不到时按同实体同 basename 兜底（旧格式 key 被误重构为新格式）', async () => {
+    await call(env, 'POST', '/api/v1/clients', token, { name: '店A' });
+    const clients = (await (await call(env, 'GET', '/api/v1/clients', token)).json()) as { clients: Array<{ id: string }> };
+    await call(env, 'POST', '/api/v1/items', token, {
+      name: '白菜', prices: [{ unit: '斤', purchase_price: 2, sale_price: 2.5 }],
+    });
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ prices: Array<{ id: string }> }>;
+    };
+    const sale = await call(env, 'POST', '/api/v1/sales', token, {
+      client_id: clients.clients[0].id, happened_at: '2026-03-03',
+      items: [{ price_id: items.items[0].prices[0].id, quantity: 1 }],
+    });
+    const saleId = ((await sale.json()) as { id: string }).id;
+    const line = await (env.DB as FakeD1).prepare('SELECT id FROM sale_items WHERE sale_id = ?').bind(saleId).first<{ id: string }>();
+    const lineId = line!.id;
+    // 旧格式 key（含实体段）引用行 + R2 文件
+    const legacyKey = `taozhu/attachments/sale_item/${lineId}/legacyabc.jpg`;
+    await env.BUCKET.put(legacyKey, new Uint8Array([9, 9, 9]));
+    await (env.DB as FakeD1).prepare(
+      "INSERT INTO attachment_refs (id, entity, entity_id, file_key, md5) VALUES (?, 'sale_item', ?, ?, 'legacyabc')",
+    ).bind(`sale_item:${lineId}:${legacyKey}`, lineId, legacyKey).run();
+    // 客户端按新格式重构 key 发删除（旧版行为：匹配不到 → 0 行删除却回 204 → 永久残留）
+    const push = await call(env, 'POST', '/api/v1/sync/push', token, {
+      device_id: 'dev-legacy-del',
+      changes: [{
+        entity_type: 'attachment', entity_sync_id: 'taozhu/images/attachments/legacyabc.jpg', action: 'delete',
+        updated_at: new Date().toISOString(),
+        payload: { file_key: 'taozhu/images/attachments/legacyabc.jpg', entity: 'sale_item', id: lineId },
+      }],
+    });
+    const res = (await push.json()) as { accepted: number; rejected: number };
+    expect(res.accepted).toBe(1);
+    expect(res.rejected).toBe(0);
+    const left = await (env.DB as FakeD1).prepare("SELECT COUNT(*) AS n FROM attachment_refs WHERE entity_id = ?").bind(lineId).first<{ n: number }>();
+    expect(left?.n ?? 0).toBe(0);
+    expect(await env.BUCKET.get(legacyKey)).toBeNull();
+  });
 });
 
 describe('附件存储工厂（createStorage）', () => {

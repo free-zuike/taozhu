@@ -7,7 +7,7 @@
 import { stockDelta, stockDeltaFor } from './stock';
 import { randomId } from './password';
 import { createStorage } from '../services/storage';
-import { parseAttachmentKey, deleteEntityAttachments } from './image-key';
+import { parseAttachmentKey, deleteEntityAttachments, deleteEntityAttachmentRefs } from './image-key';
 import { recordChange, type SyncChangeInput } from './changes';
 import { getRoundingConfig, roundMoney } from './money';
 import { consumeFifoStatements, consumeLossStatements, releaseSaleUsesStatements } from './fifo';
@@ -221,7 +221,7 @@ export function maskPayload(entityType: string, payload: unknown): unknown {
 // push 应用到业务表（业务表 = 投影）。与在线路由一致的校验与库存联动。
 // ---------------------------------------------------------------------------
 
-async function applySaleUpsert(db: D1Database, id: string, p: Record<string, any>): Promise<void> {
+async function applySaleUpsert(db: D1Database, env: Env, id: string, p: Record<string, any>): Promise<void> {
   // 明细行缺失/为空（客户端异常 payload）→ 拒绝应用，保留服务器已有明细——防全量覆盖后丢数据
   const items = p.items as Record<string, any>[] | undefined;
   if (!Array.isArray(items) || items.length === 0) {
@@ -248,6 +248,7 @@ async function applySaleUpsert(db: D1Database, id: string, p: Record<string, any
   if (relAll.length > 0) await db.batch(relAll);
   batch.push(...old.results.map((it) => stockDeltaFor(db, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, 1)));
   batch.push(db.prepare('DELETE FROM sale_items WHERE sale_id = ?').bind(id));
+  const newLineIds = new Set<string>();
   for (const it of ((p.items as Record<string, any>[]) ?? [])) {
     const qty = Number(it.quantity) || 0;
     const itemId = String(it.item_id ?? '').trim();
@@ -259,6 +260,7 @@ async function applySaleUpsert(db: D1Database, id: string, p: Record<string, any
     const countQty = Number(it.count_qty);
     const effCount = Number.isFinite(countQty) && countQty !== 0 ? countQty : qty;
     const saleItemId = it.id ?? randomId();
+    newLineIds.add(saleItemId);
     const manual = it.cost_manual === true && Number(it.cost_price) > 0;
     const archivePrice = (await db.prepare(
       'SELECT purchase_price FROM item_prices WHERE item_id = ? AND unit = ? AND active = 1 ORDER BY created_at DESC LIMIT 1',
@@ -286,9 +288,17 @@ async function applySaleUpsert(db: D1Database, id: string, p: Record<string, any
     batch.push(stockDeltaFor(db, { item_id: itemId, unit: it.unit ?? '', quantity: qty, count_qty: effCount === qty ? null : effCount, count_unit: it.count_unit ?? null }, -1));
   }
   await db.batch(batch);
+  // 整单聚合 upsert 换掉/移除的旧行：行级附件引用必须一并清理（引用驱动：行没了引用即删）。
+  // 此前只删旧行不清理 sale_item 引用 → 服务器 attachment_refs 残留悬空引用：
+  // 服务端计数虚高、in-use 反复下发，客户端僵尸清理又删掉 → 同步面板"本地 N / 服务器 N+2"
+  // 永远对不上，且文件仍被有效引用占着 → 孤儿扫描也清不掉。
+  for (const o of old.results) {
+    if (newLineIds.has(o.id)) continue;
+    try { await deleteEntityAttachments(env, 'sale_item', o.id); } catch (_) {}
+  }
 }
 
-async function applyPurchaseUpsert(db: D1Database, id: string, p: Record<string, any>): Promise<void> {
+async function applyPurchaseUpsert(db: D1Database, env: Env, id: string, p: Record<string, any>): Promise<void> {
   // 明细行缺失/为空（客户端异常 payload）→ 拒绝应用，保留服务器已有明细——防全量覆盖后丢数据
   const items = p.items as Record<string, any>[] | undefined;
   if (!Array.isArray(items) || items.length === 0) {
@@ -296,11 +306,12 @@ async function applyPurchaseUpsert(db: D1Database, id: string, p: Record<string,
   }
   // 去单据化：无 purchases 头表（已物理删除），行即主记录，头字段由行聚合派生
   const old = await db.prepare(
-    `SELECT pi.item_id, pi.unit, pi.quantity, pi.count_qty, i.count_unit
+    `SELECT pi.id, pi.item_id, pi.unit, pi.quantity, pi.count_qty, i.count_unit
      FROM purchase_items pi LEFT JOIN items i ON i.id = pi.item_id WHERE pi.purchase_id = ?`).bind(id)
-    .all<{ item_id: string; unit: string; quantity: number; count_qty: number | null; count_unit?: string | null }>();
+    .all<{ id: string; item_id: string; unit: string; quantity: number; count_qty: number | null; count_unit?: string | null }>();
   const batch: D1PreparedStatement[] = old.results.map((it) => stockDeltaFor(db, { item_id: it.item_id, unit: it.unit, quantity: it.quantity, count_qty: it.count_qty, count_unit: it.count_unit }, -1));
   batch.push(db.prepare('DELETE FROM purchase_items WHERE purchase_id = ?').bind(id));
+  const newLineIds = new Set<string>();
   for (const it of ((p.items as Record<string, any>[]) ?? [])) {
     const qty = Number(it.quantity) || 0;
     const itemId = String(it.item_id ?? '').trim();
@@ -309,14 +320,21 @@ async function applyPurchaseUpsert(db: D1Database, id: string, p: Record<string,
     const amount = Number(it.amount) || qty * (Number(it.purchase_price) || 0);
     const countQty = Number(it.count_qty);
     const effCount = Number.isFinite(countQty) && countQty > 0 ? countQty : qty;
+    const lineId = it.id ?? randomId();
+    newLineIds.add(lineId);
     batch.push(db.prepare(
       'INSERT INTO purchase_items (id, purchase_id, item_id, unit, quantity, count_qty, purchase_price, amount, happened_at, note, sort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).bind(it.id ?? randomId(), id, itemId, it.unit ?? '', qty, effCount === qty ? null : effCount,
+    ).bind(lineId, id, itemId, it.unit ?? '', qty, effCount === qty ? null : effCount,
       Number(it.purchase_price) || 0, amount,
       it.happened_at || p.happened_at || null, it.note ?? '', Number(it.sort) || 0));
     batch.push(stockDeltaFor(db, { item_id: itemId, unit: it.unit ?? '', quantity: qty, count_qty: effCount === qty ? null : effCount, count_unit: it.count_unit ?? null }, 1));
   }
   await db.batch(batch);
+  // 同 applySaleUpsert：整单聚合 upsert 换掉/移除的旧行，行级附件引用一并清理（防服务器残留悬空引用）
+  for (const o of old.results) {
+    if (newLineIds.has(o.id)) continue;
+    try { await deleteEntityAttachments(env, 'purchase_item', o.id); } catch (_) {}
+  }
 }
 
 /** 单据级实体 upsert 后：附件引用差集对齐（引用差集驱动——payload.attachments 为期望引用全集）：
@@ -846,7 +864,7 @@ export async function applyChange(
             try { await deleteEntityAttachments(env, 'sale', id); } catch (_) {}
           }
         } else {
-          await applySaleUpsert(db, id, p);
+          await applySaleUpsert(db, env, id, p);
           // 附件引用差集：仅当 payload 显式提供 attachments 数组才收敛（payload 为期望全集）。
           // 未提供（历史客户端/页面保存快照不含附件字段）→ 跳过收敛，保留现有引用（防误删已挂图单据）
           if (Array.isArray(p.attachments)) {
@@ -884,7 +902,7 @@ export async function applyChange(
             try { await deleteEntityAttachments(env, 'purchase', id); } catch (_) {}
           }
         } else {
-          await applyPurchaseUpsert(db, id, p);
+          await applyPurchaseUpsert(db, env, id, p);
           if (Array.isArray(p.attachments)) {
             await syncAttachRefsAfterUpsert(env, 'purchase', id, new Set((p.attachments as string[]).map(String)));
           }
@@ -934,14 +952,8 @@ export async function applyChange(
             // 拒绝删除防误删共用图（同图被多实体引用时兜底删全部=误删共享）
             return { ok: false, error: '附件删除需 entity/entity_id（共用图保护）' };
           }
-          await db.prepare(
-            'DELETE FROM attachment_refs WHERE file_key = ? AND entity = ? AND entity_id = ?',
-          ).bind(key, entity, entityId).run();
-          // 删除后该文件仍被其他实体引用（共用图）→ 不删 R2；零引用才物理删
-          const cnt = await db.prepare('SELECT COUNT(*) AS n FROM attachment_refs WHERE file_key = ?').bind(key).first<{ n: number }>();
-          if ((cnt?.n ?? 0) === 0) {
-            try { await createStorage(env).delete(key); } catch (_) {}
-          }
+          // 精确 key 匹配 + 旧格式 key 误重构兜底（同实体同 basename）：删引用+补发删除变更+零引用回收 R2
+          await deleteEntityAttachmentRefs(env, key, entity, entityId);
         }
         break;
       default:

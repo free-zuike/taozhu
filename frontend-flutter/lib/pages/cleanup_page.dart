@@ -279,6 +279,9 @@ class _CleanupPageState extends State<CleanupPage> {
                     'entity': a['entity'] ?? '',
                     'entity_id': a['id'] ?? '',
                     'file': a['file'] ?? '',
+                    // 保留服务器真实 key（旧格式含实体段）：缺失时附件查看器/删除会按新格式重构 key，
+                    // 匹配不到旧格式引用行 → 删不掉云端引用（本地/服务器计数永久对不上）
+                    'key': a['key'] ?? '',
                   })
               .where((r) => r['entity'] != '' && r['entity_id'] != '' && r['file'] != '')
               .toList();

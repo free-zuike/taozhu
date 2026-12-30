@@ -5,7 +5,7 @@ import { authMiddleware, adminOnly } from '../middleware/auth';
 import { verifyToken } from '../lib/jwt';
 import { createStorage } from '../services/storage';
 import { notifyClients } from '../services/sync-hub';
-import { attachmentContentKey, LEGACY_IMAGE_PREFIXES, parseAttachmentKey } from '../lib/image-key';
+import { attachmentContentKey, LEGACY_IMAGE_PREFIXES, parseAttachmentKey, deleteEntityAttachmentRefs } from '../lib/image-key';
 import { recordChange } from '../lib/sync';
 import { versionedSnapshot, unaffectedTypes, expireSnapshots } from '../lib/snapshot';
 import { loadGlobalCounts } from '../lib/global-counts';
@@ -82,6 +82,57 @@ attachmentsRouter.use('*', async (c, next) => {
   }
   return authMiddleware()(c, next);
 });
+
+/** 悬空行级附件引用自愈清理：sale_item / purchase_item 引用指向的明细行已不存在
+ *  （整单聚合 upsert 换行 id / 旧版编辑重建行等残留 → 服务器计数虚高、in-use 反复下发，
+ *  客户端僵尸清理又删掉 = 同步面板"本地 N / 服务器 N+2"永远对不上且清理页无孤儿可清）。
+ *  删除引用 + 补发 attachment 删除变更（各端 pull 清本地引用）+ 零引用文件回收 R2。
+ *  安全阀：① 只清行级实体（单据级豁免，保护未保存单据/识别图先挂后存——与本地僵尸清理同口径）；
+ *  ② 只清创建超过 24h 的（保护"附件先上传、行记录随后 push"的同轮同步窗口与未保存草稿）；
+ *  ③ 回收站（voided_orders）快照里仍含该行 id 的不清（恢复单据时凭证要回来）。 */
+async function purgeDanglingLineRefs(env: Env): Promise<number> {
+  const db = env.DB;
+  const cutoff = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+  const stale: Array<{ id: string; entity: string; entity_id: string; file_key: string }> = [];
+  for (const [entity, table] of [['sale_item', 'sale_items'], ['purchase_item', 'purchase_items']] as const) {
+    const rows = await db.prepare(
+      `SELECT ar.id, ar.entity, ar.entity_id, ar.file_key FROM attachment_refs ar
+       WHERE ar.entity = ? AND ar.created_at < ?
+         AND NOT EXISTS (SELECT 1 FROM ${table} t WHERE t.id = ar.entity_id)`,
+    ).bind(entity, cutoff).all<{ id: string; entity: string; entity_id: string; file_key: string }>();
+    for (const r of rows.results) {
+      // 回收站快照里还有该行（作废单保留凭证等待恢复）→ 不清
+      const inTrash = await db.prepare('SELECT 1 AS hit FROM voided_orders WHERE payload LIKE ? LIMIT 1')
+        .bind(`%"id":"${r.entity_id}"%`).first<{ hit: number }>();
+      if (!inTrash) stale.push(r);
+    }
+  }
+  if (stale.length === 0) return 0;
+  const store = createStorage(env);
+  const keys = new Set<string>();
+  for (const r of stale) {
+    await db.prepare('DELETE FROM attachment_refs WHERE id = ?').bind(r.id).run();
+    keys.add(r.file_key);
+    try {
+      await recordChange(db, {
+        entity_type: 'attachment',
+        entity_sync_id: r.file_key,
+        action: 'delete',
+        payload: { file_key: r.file_key, file: r.file_key.split('/').pop() ?? '', entity: r.entity, id: r.entity_id },
+        updated_at: new Date().toISOString(),
+      });
+    } catch (_) {}
+  }
+  for (const key of keys) {
+    const cnt = await db.prepare('SELECT COUNT(*) AS n FROM attachment_refs WHERE file_key = ?').bind(key).first<{ n: number }>();
+    if ((cnt?.n ?? 0) === 0) {
+      try { await store.delete(key); } catch (_) {}
+    }
+  }
+  // 删除绕过常规写路径，计数/in-use 快照显式失效（recordChange 也会 bump 游标，双保险）
+  await expireSnapshots(db);
+  return stale.length;
+}
 
 const VALID_ENTITY = ['sale', 'purchase', 'payment', 'sale_item', 'purchase_item'];
 /** 单据级实体（counts 支持按店铺汇总；行级无店铺维度，仅按 ids） */
@@ -317,6 +368,8 @@ async function computeInUse(env: Env): Promise<Array<{ key: string; entity: stri
   const db = env.DB;
   const out: Array<{ key: string; entity: string; id: string; file: string; size: number }> = [];
   const seen = new Set<string>();
+  // 先清悬空行级引用（自愈）：返回的 in-use 不含指向已不存在明细行的脏引用，各端随之收敛
+  try { await purgeDanglingLineRefs(env); } catch (_) {}
   // ① 引用表（权威）：entity/id/file 直接从表取，不做任何正则
   const refRows = await db.prepare('SELECT file_key, entity, entity_id FROM attachment_refs').all<{
     file_key: string; entity: string; entity_id: string;
@@ -514,26 +567,21 @@ attachmentsRouter.delete('/', async (c) => {
   const parsed = parseAttachmentKey(key);
   const qEntity = c.req.query('entity') ?? '';
   const qId = c.req.query('id') ?? '';
-  if (parsed) {
-    await db.prepare(
-      'DELETE FROM attachment_refs WHERE file_key = ? AND entity = ? AND entity_id = ?',
-    ).bind(key, parsed.entity, parsed.id).run();
-  } else if (qEntity && qId) {
-    await db.prepare(
-      'DELETE FROM attachment_refs WHERE file_key = ? AND entity = ? AND entity_id = ?',
-    ).bind(key, qEntity, qId).run();
-  } else {
-    return c.json({ error: '附件删除需 entity/id（共用图保护）' }, 400);
-  }
-  // 该文件仍被其他实体引用（共用图）→ 保留 R2；零引用才物理删
-  const cnt = await db.prepare('SELECT COUNT(*) AS n FROM attachment_refs WHERE file_key = ?').bind(key).first<{ n: number }>();
-  if ((cnt?.n ?? 0) === 0) {
-    await store.delete(key);
-  }
-  // 引用变化入变更流（对齐参考架构：删除=一条 delete 变更，其他端 pull 到后删本地引用+副本）
   const entity = parsed?.entity ?? qEntity;
   const entityId = parsed?.id ?? qId;
-  if (entity && entityId) {
+  if (!entity || !entityId) {
+    return c.json({ error: '附件删除需 entity/id（共用图保护）' }, 400);
+  }
+  // 精确 key 匹配 + 旧格式 key 被客户端重构时的同实体同 basename 兜底：
+  // 否则 0 行删除仍回 204，客户端以为删成功 → 服务器引用残留 → 本地/服务器计数永远对不上
+  const deleted = await deleteEntityAttachmentRefs(c.env, key, entity, entityId);
+  if (deleted.length === 0) {
+    // 引用本就不在：保持幂等成功；顺手回收无引用的同 key 残留对象
+    const cnt = await db.prepare('SELECT COUNT(*) AS n FROM attachment_refs WHERE file_key = ?').bind(key).first<{ n: number }>();
+    if ((cnt?.n ?? 0) === 0) {
+      try { await store.delete(key); } catch (_) {}
+    }
+    // 重复删除也补一条 delete 变更（其他端 pull 后清本地引用+副本）
     const user = c.get('user');
     await recordChange(db, {
       entity_type: 'attachment',
@@ -543,8 +591,6 @@ attachmentsRouter.delete('/', async (c) => {
       updated_at: new Date().toISOString(),
       updated_by_username: user?.username ?? null,
     });
-  } else {
-    await notifyClients();
   }
   return c.body(null, 204);
 });
