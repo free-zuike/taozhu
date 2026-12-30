@@ -221,7 +221,6 @@ class _PurchasePageState extends State<PurchasePage> {
       _pendingPhoto = bytes; // 兼容标记（log/UI 判断有识别图）
       _pendingGroups.add({'file': fileName, 'rowIds': <String>[]});
       // 单据级挂载一份（_purchaseId=客户端生成正式 id，提交前后不变）
-      await SyncService.clearTombstone(entity: 'purchase', id: _purchaseId, file: fileName);
       await LocalDb.upsertOne('attachment_refs', {
         'id': 'purchase/$_purchaseId/$fileName',
         'entity': 'purchase',

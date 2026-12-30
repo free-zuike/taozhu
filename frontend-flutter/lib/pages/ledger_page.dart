@@ -563,17 +563,8 @@ class _LedgerPageState extends State<LedgerPage> {
     }
     // ② 云端批量 counts（一次一个实体；仅同步完成后台刷新或 Web 直连时执行，页面加载不发请求）
     // 本地删除走变更流异步（云端引用还没删），直接覆盖会把刚删的附件数"复活"回图标——
-    // 合并时跳过「本地已无引用且存在删除墓碑」的实体（删除意图=权威，云端旧值不覆盖）
-    final tombstoned = <String>{};
-    if (!kIsWeb) {
-      try {
-        for (final t in await LocalDb.getAll('deleted_attachments')) {
-          final e = '${t['entity'] ?? ''}';
-          final i = '${t['entity_id'] ?? ''}';
-          if (e.isNotEmpty && i.isNotEmpty) tombstoned.add('$e/$i');
-        }
-      } catch (_) {}
-    }
+    // 合并时跳过「本地已无引用且删除变更仍在待推送队列」的实体（删除意图=权威，云端旧值不覆盖）
+    final tombstoned = await SyncService.pendingAttachmentDeleteEntities();
     if (withCloud || kIsWeb) {
       Future<void> fetch(String entity, List<String> ids) async {
         if (ids.isEmpty) return;

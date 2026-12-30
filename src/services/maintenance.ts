@@ -7,6 +7,7 @@
  * sync_changes 是 append-only 变更流，每行带实体完整快照，增长最快。
  */
 import { deleteEntityAttachments } from '../lib/image-key';
+import { purgeDanglingLineRefs } from '../lib/attachment-cleanup';
 import { entityExists, type VoidableEntity } from './voided';
 import type { Env } from '../types';
 
@@ -23,6 +24,8 @@ export interface MaintenanceResult {
   share_links: number;
   idempotency_keys: number;
   voided_orders: number;
+  /** 悬空行级附件引用清理条数（见 lib/attachment-cleanup.ts） */
+  attachment_refs: number;
   cutoff: string;
 }
 
@@ -33,7 +36,7 @@ export interface MaintenanceResult {
  */
 export async function runDailyMaintenance(db: D1Database, force = false, env?: Env): Promise<MaintenanceResult> {
   const zero = (): MaintenanceResult => ({
-    ran: false, audit_logs: 0, sync_changes: 0, share_links: 0, idempotency_keys: 0, voided_orders: 0, cutoff: '',
+    ran: false, audit_logs: 0, sync_changes: 0, share_links: 0, idempotency_keys: 0, voided_orders: 0, attachment_refs: 0, cutoff: '',
   });
   const today = new Date().toISOString().slice(0, 10);
   if (!force) {
@@ -82,6 +85,14 @@ export async function runDailyMaintenance(db: D1Database, force = false, env?: E
     const v = await db.prepare('DELETE FROM voided_orders WHERE voided_at < ?').bind(voidCut).run();
     voided = v.meta.changes ?? 0;
   } catch (_) { /* no such table */ }
+  // 悬空行级附件引用自愈清理（App 0.17.547 起同步不再拉 /attachments/in-use，这里做定时兜底）：
+  // 删引用 + 补发 attachment 删除变更 + 零引用 R2 回收；env 未传（部分单测）时跳过
+  let danglingRefs = 0;
+  if (env) {
+    try {
+      danglingRefs = await purgeDanglingLineRefs(env);
+    } catch (_) { /* 单次自愈失败不阻断维护 */ }
+  }
   // 水位：/sync/pull 用它判断客户端游标是否落在已删除区间，避免静默丢增量
   const minId = await db.prepare('SELECT MIN(id) AS m FROM sync_changes').first<{ m: number | null }>();
   await db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)")
@@ -95,6 +106,7 @@ export async function runDailyMaintenance(db: D1Database, force = false, env?: E
     share_links: sh.meta.changes ?? 0,
     idempotency_keys: ik.meta.changes ?? 0,
     voided_orders: voided,
+    attachment_refs: danglingRefs,
     cutoff,
   };
 }

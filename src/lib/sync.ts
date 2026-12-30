@@ -88,14 +88,13 @@ export async function buildPayload(db: D1Database, entityType: string, id: strin
       const happenedAt = rows.results.map((r) => `${r.happened_at ?? ''}`).reduce((a, b) => (a >= b ? a : b), '');
       const total = rows.results.reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const money = await getRoundingConfig(db);
-      const refs = await db.prepare(
-        "SELECT entity, entity_id, file_key FROM attachment_refs WHERE (entity = 'sale' AND entity_id = ?) OR (entity = 'sale_item' AND entity_id IN (SELECT id FROM sale_items WHERE sale_id = ?))",
-      ).bind(id, id).all<{ entity: string; entity_id: string; file_key: string }>();
+      // 注意：附件不走单据 payload（附件引用由 attachment_refs + attachment 变更流维护，
+      // 全量同步由 /sync/full attachments 下发）——此前 payload 里回传 attachments 字符串数组，
+      // 客户端编辑单据时把旧数组原样推回会触发服务端差集收敛，误删之后新增的附件
       return {
         id, client_id: clientId, client_name: clientRow?.name ?? '',
         happened_at: happenedAt, note: `${rows.results[0].note ?? ''}`, total: roundMoney(total, money),
         items: rows.results,
-        attachments: refs.results.map((x) => x.file_key),
       };
     }
     case 'purchase': {
@@ -107,13 +106,9 @@ export async function buildPayload(db: D1Database, entityType: string, id: strin
       const happenedAt = rows.results.map((r) => `${r.happened_at ?? ''}`).reduce((a, b) => (a >= b ? a : b), '');
       const total = rows.results.reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const money = await getRoundingConfig(db);
-      const refs = await db.prepare(
-        "SELECT entity, entity_id, file_key FROM attachment_refs WHERE (entity = 'purchase' AND entity_id = ?) OR (entity = 'purchase_item' AND entity_id IN (SELECT id FROM purchase_items WHERE purchase_id = ?))",
-      ).bind(id, id).all<{ entity: string; entity_id: string; file_key: string }>();
       return {
         id, happened_at: happenedAt, note: `${rows.results[0].note ?? ''}`, total: roundMoney(total, money),
         items: rows.results,
-        attachments: refs.results.map((x) => x.file_key),
       };
     }
     case 'sale_item': {
@@ -122,15 +117,11 @@ export async function buildPayload(db: D1Database, entityType: string, id: strin
          FROM sale_items si JOIN items i ON i.id = si.item_id WHERE si.id = ?`,
       ).bind(id).first<Record<string, unknown>>();
       if (!r) return null;
-      const refs = await db.prepare(
-        "SELECT entity, entity_id, file_key FROM attachment_refs WHERE entity = 'sale_item' AND entity_id = ?",
-      ).bind(id).all<{ entity: string; entity_id: string; file_key: string }>();
       return {
         id: r.id, sale_id: r.sale_id, client_id: r.client_id ?? '', item_id: r.item_id,
         item_name: r.item_name, item_category: r.item_category ?? '', unit: r.unit ?? '',
         quantity: r.quantity ?? 0, count_qty: r.count_qty ?? null, sale_price: r.sale_price ?? 0, cost_price: r.cost_price ?? 0,
         amount: r.amount ?? 0, happened_at: r.happened_at ?? '', note: r.note ?? '', sort: Number(r.sort) || 0,
-        attachments: refs.results.map((x) => x.file_key),
       };
     }
     case 'purchase_item': {
@@ -139,27 +130,19 @@ export async function buildPayload(db: D1Database, entityType: string, id: strin
          FROM purchase_items pi JOIN items i ON i.id = pi.item_id WHERE pi.id = ?`,
       ).bind(id).first<Record<string, unknown>>();
       if (!r) return null;
-      const refs = await db.prepare(
-        "SELECT entity, entity_id, file_key FROM attachment_refs WHERE entity = 'purchase_item' AND entity_id = ?",
-      ).bind(id).all<{ entity: string; entity_id: string; file_key: string }>();
       return {
         id: r.id, purchase_id: r.purchase_id, item_id: r.item_id,
         item_name: r.item_name, item_category: r.item_category ?? '', unit: r.unit ?? '',
         quantity: r.quantity ?? 0, count_qty: r.count_qty ?? null, purchase_price: r.purchase_price ?? 0,
         amount: r.amount ?? 0, happened_at: r.happened_at ?? '', note: r.note ?? '', sort: Number(r.sort) || 0,
-        attachments: refs.results.map((x) => x.file_key),
       };
     }
     case 'payment': {
       const r = await db.prepare('SELECT * FROM payments WHERE id = ?').bind(id).first<Record<string, unknown>>();
       if (!r) return null;
-      const refs = await db.prepare(
-        "SELECT entity, entity_id, file_key FROM attachment_refs WHERE entity = 'payment' AND entity_id = ?",
-      ).bind(id).all<{ entity: string; entity_id: string; file_key: string }>();
       return {
         id: r.id, client_id: r.client_id, happened_at: r.happened_at,
         amount: r.amount, waived: r.waived ?? 0, method: r.method ?? '', note: r.note ?? '',
-        attachments: refs.results.map((x) => x.file_key),
       };
     }
     case 'loss_record': {

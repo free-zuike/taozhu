@@ -1202,6 +1202,33 @@ describe('附件删除走同步变更流（引用变更流驱动：本地删 →
     expect(left?.n ?? 0).toBe(0);
     expect(await env.BUCKET.get(legacyKey)).toBeNull();
   });
+
+  it('/sync/full 下发结构化附件引用（entity/entity_id/file/key）——App 全量同步据此重建本地引用表', async () => {
+    await call(env, 'POST', '/api/v1/clients', token, { name: '店A' });
+    const clients = (await (await call(env, 'GET', '/api/v1/clients', token)).json()) as { clients: Array<{ id: string }> };
+    await call(env, 'POST', '/api/v1/items', token, {
+      name: '白菜', prices: [{ unit: '斤', purchase_price: 2, sale_price: 2.5 }],
+    });
+    const items = (await (await call(env, 'GET', '/api/v1/items', token)).json()) as {
+      items: Array<{ prices: Array<{ id: string }> }>;
+    };
+    const sale = await call(env, 'POST', '/api/v1/sales', token, {
+      client_id: clients.clients[0].id, happened_at: '2026-03-04',
+      items: [{ price_id: items.items[0].prices[0].id, quantity: 1 }],
+    });
+    const saleId = ((await sale.json()) as { id: string }).id;
+    const line = await (env.DB as FakeD1).prepare('SELECT id FROM sale_items WHERE sale_id = ?').bind(saleId).first<{ id: string }>();
+    const up = (await (await call(env, 'POST', `/api/v1/attachments?entity=sale_item&id=${line!.id}`, token, photoForm(), true)).json()) as { key: string };
+    const full = (await (await call(env, 'GET', '/api/v1/sync/full', token)).json()) as {
+      attachments: Array<{ entity: string; entity_id: string; file: string; key: string }>;
+    };
+    expect(full.attachments).toContainEqual({
+      entity: 'sale_item',
+      entity_id: line!.id,
+      file: up.key.split('/').pop(),
+      key: up.key,
+    });
+  });
 });
 
 describe('附件存储工厂（createStorage）', () => {

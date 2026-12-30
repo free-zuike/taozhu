@@ -20,12 +20,7 @@ const kDeletedItemsKey = 'taozhu_deleted_items';
 /// 待上传附件队列 key（SharedPreferences JSON 数组 [{entity,id,fileName}]）：
 /// 页面添加附件先落本地副本再入队，sync() 编排统一上传（附件上传是同步引擎一部分）。
 const kPendingUploadsKey = 'taozhu_pending_uploads';
-/// 附件删除墓碑表（本地持久化）：所有删除附件/删行/删单路径写入 {entity, entity_id, file}，
-/// pull 全量刷新先把命中墓碑的三元组剔除——对齐参考实现 CouchDB 墓碑语义：
-/// 删除永胜、已删引用绝不被快照复活（比内存 pendingDel 更强：覆盖删行/删单这类
-/// 没有 attachment 删除变更的路径）；服务器确认删除（in-use 快照已无该三元组）后清除墓碑。
-const kDeletedAttachmentsStore = 'deleted_attachments';
-/// 在用附件列表客户端缓存（降 /in-use 触发频次——服务端对 attachment_refs 全表扫是 D1 读额度主耗）
+/// 在用附件列表客户端缓存（仅 pushPending 兜底解析历史 attachment 删除变更用，降 /in-use 触发频次）
 const _kInUseCacheKey = 'taozhu_inuse_cache';
 const _kInUseCacheTsKey = 'taozhu_inuse_cache_ts';
 const _kInUseCacheTtlMs = 5 * 60 * 1000;
@@ -140,12 +135,6 @@ class SyncService {
     version.notifyListeners();
   }
 
-  /// 全量/增量同步完成后：补齐"在用"附件的本地副本（附件不走 sync_changes，同步只拉实体不拉图；
-  /// 本地副本被清理后离线不可见——违背本地优先。从 /attachments/in-use 拿服务器在用引用的规范化三元组
-  /// {entity,id,file}（后端以 attachment_refs 引用表为权威 + R2 扫描兜底），逐张下载。
-  /// 已存在跳过；并发 4 + 指数退避重试 3 次；单张失败静默跳过（下次同步再补），不阻塞同步主流程。
-  /// 同时把三元组持久化到本地 attachment_refs store（离线清理页按本地表 basename 判定孤儿，
-  /// 对齐参考实现本地 transaction_attachments 范式，不依赖网络）。
   /// 拉取「在用附件」列表（服务端 /attachments/in-use），带客户端缓存：
   /// 5 分钟内复用，避免每次同步都触发服务端对 attachment_refs 全表扫（D1 读额度主要消耗源）。
   /// 删除传播主路径走变更流（attachment delete 变更），本缓存只影响收敛兜底时效，安全。
@@ -190,9 +179,8 @@ class SyncService {
     return (list: list, fresh: true);
   }
 
-  /// 上传成功后作废客户端 in-use 缓存（下一次必须向服务器取新鲜列表）。
-  /// 否则刚上传的引用会在 5 分钟旧缓存里缺席，被 downloadInUseAttachments 的
-  /// 「本地独有引用收敛」误判成未上传 → 重新入队 → 每次同步重传同一附件。
+  /// 上传成功后作废客户端 in-use 缓存（下一次必须向服务器取新鲜列表；
+  /// pushPending 的历史附件删除兜底按它解析 entity/id，缓存旧了会漏解析）。
   static Future<void> _invalidateInUseCache() async {
     try {
       final p = await SharedPreferences.getInstance();
@@ -201,253 +189,64 @@ class SyncService {
     } catch (_) {}
   }
 
+  /// 补齐本地缺失的附件副本（beecount 模式：本地 attachment_refs 是权威，同步只补文件）：
+  /// - 本地引用表由变更流（attachment upsert/delete）+ 全量同步（/sync/full attachments）
+  ///   + 本机增删维护，不再每轮用 /attachments/in-use 全量覆盖本地表 → 不需要删除墓碑；
+  /// - 每条引用带服务器真实 key（旧格式含实体段），本地 attachments/{file} 不存在就按 key 下载
+  ///   （同图一份：同 file 多引用只下一次）；
+  /// - 并发 4 + 指数退避重试 3 次；单张失败静默跳过（下次同步再补），不阻塞同步主流程。
   static Future<void> downloadInUseAttachments() async {
     if (kIsWeb) return;
-    List<Map<String, dynamic>> inUse;
-    var inUseFresh = false;
-    // 删除墓碑集合：引用刷新（过滤）与下载循环（跳过已删）共用，必须提升到函数作用域
-    final tombstones = <String>{};
     try {
-      // 在用列表拉取（带 5 分钟客户端缓存，避免每次同步触发服务端 attachment_refs 全表扫——D1 读额度主耗）。
-      // 删除传播主路径走变更流（attachment delete 变更），缓存仅影响收敛兜底时效，安全。
-      final fetched = await _fetchInUse();
-      inUse = fetched.list;
-      inUseFresh = fetched.fresh;
-      // 服务器在用的规范化三元组（entity/id/basename）：墓碑清理与待传队列清理共用。
-      // 队列清理必须只认服务器在册的条目——不能用下方合并了本地登记的 refs 判定，
-      // 否则上传失败的队列条目会被本地引用行提前清掉，不再重试。
-      final serverIds = <String>{
-        for (final a in inUse)
-          '${a['entity'] ?? ''}/${a['id'] ?? ''}/${'${a['file'] ?? ''}'.split('/').last}',
-      };
-      // 本地删除墓碑（deleted_attachments）：所有删除附件/删行/删单路径写入，
-      // pull 全量刷新先把命中墓碑的三元组剔除——删除永胜，绝不被旧快照复活
-      // （对齐参考实现 CouchDB 墓碑语义；比内存 pendingDel 覆盖更全：删行删单元
-      //  无 attachment 删除变更，只有墓碑能挡住"删行后行级引用被 pull 写回"）
-      try {
-        for (final t in await LocalDb.getAll(kDeletedAttachmentsStore)) {
-          final e = '${t['entity'] ?? ''}';
-          final i = '${t['entity_id'] ?? ''}';
-          final f = '${t['file'] ?? ''}';
-          if (e.isNotEmpty && i.isNotEmpty && f.isNotEmpty) tombstones.add('$e/$i/${f.split('/').last}');
-        }
-      } catch (_) {}
-      // 墓碑重试（自愈）：服务器 in-use 仍列出墓碑三元组 = 本地已删但云端引用没删掉
-      // （旧版删除变更带重构的新格式 key，匹配不到服务器旧格式引用行 → 0 行删除仍回 204，
-      //  客户端以为删成功→墓碑永不清：本地少 2 条 / 服务器多 2 条永远对不上，清理页也无孤儿可清）。
-      // 仅新鲜列表判定；用服务器返回的真实 key + entity/id 重入队删除（已有同 key 待推则跳过防刷屏）。
-      if (inUseFresh) {
-        final pendingDel = <String>{};
-        try {
-          for (final x in await LocalDb.getPendingChanges()) {
-            if ('${x['entity_type'] ?? ''}' == 'attachment' && '${x['action'] ?? ''}' == 'delete') {
-              pendingDel.add('${x['entity_sync_id'] ?? ''}');
-            }
-          }
-        } catch (_) {}
-        for (final a in inUse) {
-          final e = '${a['entity'] ?? ''}';
-          final i = '${a['id'] ?? ''}';
-          final file = '${a['file'] ?? ''}'.split('/').last;
-          if (e.isEmpty || i.isEmpty || file.isEmpty) continue;
-          if (!tombstones.contains('$e/$i/$file')) continue;
-          final key = '${a['key'] ?? ''}'.isNotEmpty ? '${a['key']}' : 'taozhu/images/attachments/$file';
-          if (pendingDel.contains(key)) continue;
-          try {
-            await enqueueChange(
-              entityType: 'attachment',
-              entitySyncId: key,
-              action: 'delete',
-              payload: {'file_key': key, 'entity': e, 'id': i},
-            );
-            pendingDel.add(key);
-            appLog('sync', '墓碑附件云端仍残留，重入队删除：$e/$i/$file', level: 'info');
-          } catch (_) {}
-        }
-      }
-      // 持久化在用三元组：本地 attachment_refs store（每次同步全量刷新，删除的引用随之消失）
-      // key=服务器真实 file_key（新旧格式都可能：旧格式化含实体段、新格式 md5-only）——
-      // 删除时按真实 key 匹配服务器引用行（重构的新格式 key 匹配不到旧格式存量行）
-      var refs = inUse
-          .map((a) => {
-                'id': '${a['entity'] ?? ''}/${a['id'] ?? ''}/${a['file'] ?? ''}',
-                'entity': a['entity'] ?? '',
-                'entity_id': a['id'] ?? '',
-                'file': a['file'] ?? '',
-                'key': a['key'] ?? '',
-              })
-          .where((r) => r['entity'] != '' && r['entity_id'] != '' && r['file'] != '')
-          .where((r) => !tombstones.contains('${r['entity']}/${r['entity_id']}/${r['file']}'))
-          .toList();
-      // 待上传队列中的本地登记（添加附件立即可见，还没传到服务器/已传但 in-use 未回）：
-      // 合并刷新不能把它们冲掉，否则图标"添加后灭一次、上传成功才亮"——本地优先应始终亮。
-      final pendingUploads = <String>{};
-      try {
-        final p = await SharedPreferences.getInstance();
-        pendingUploads.addAll((p.getStringList(kPendingUploadsKey) ?? [])
-            .map((e) => jsonDecode(e))
-            .whereType<Map<String, dynamic>>()
-            .map((m) => '${m['entity'] ?? ''}/${m['id'] ?? ''}/${'${m['fileName'] ?? ''}'.split('/').last}')
-            .toSet());
-        if (pendingUploads.isNotEmpty) {
-          final locals = await LocalDb.getAll('attachment_refs');
-          for (final r in locals) {
-            final id3 = '${r['entity'] ?? ''}/${r['entity_id'] ?? ''}/${'${r['file'] ?? ''}'.split('/').last}';
-            if (!pendingUploads.contains(id3)) continue;
-            if (tombstones.contains(id3)) continue;
-            if (!refs.any((x) => '${x['id']}' == id3)) refs.add(r);
-          }
-        }
-      } catch (_) {}
-      // 本地引用表对齐（服务器在用的规范化三元组全量刷新）：
-      // - 服务器引用 = 权威在册（已由上传成功即清队列 + 变更流 upsert/delete 驱动）；
-      // - 本地已有但服务器已无的行随刷新消失（残留引用收敛，修"本地47/服务器32 对不上"）；
-      // - 删除方向安全：本地删过但服务器未删的行被墓碑剔除（不复活）；
-      // - 待上传队列中的本地登记（上传失败/未上传）由上方 pendingUploads 合并保护（不冲掉）
-      try {
-        final merged = List<Map<String, dynamic>>.from(refs);
-        final ids = { for (final r in merged) '${r['entity']}/${r['entity_id']}/${r['file']}' };
-        // 待上传但服务器未回的行保留（上传中/失败的本地登记；宁留勿丢）
-        // 本地独有引用的收敛策略（修复"本地计数 > 服务器"长期对不上）：
-        // 482 已移除自动删除、492 上传改原子，孤儿不再被误删，故不再"一刀切宁留勿丢"，
-        // 改为——有本地副本的重新入队补传（计数自然向服务器收敛）；无副本且无服务器引用=真孤儿，
-        // 已无法上传，丢弃以避免本地计数虚高。
-        // **仅"本次从服务器拉取"的新鲜列表才做该判定**（inUseFresh）：缓存列表可能只是还没
-        // 包含刚上传成功的引用（上传成功已清队列），据此重入队 = 每次同步重传同一附件、
-        // 日志反复"附件上传成功"（用户反馈 2026-11-15）。缓存命中时只保留本地行，等新鲜列表再收敛。
-        final root = await getApplicationDocumentsDirectory();
-        final p = await SharedPreferences.getInstance();
-        for (final r in await LocalDb.getAll('attachment_refs')) {
-          final id3 = '${r['entity'] ?? ''}/${r['entity_id'] ?? ''}/${'${r['file'] ?? ''}'.split('/').last}';
-          if (ids.contains(id3)) continue; // 云端已回，跳过
-          if (tombstones.contains(id3)) continue; // 已删除标记，不再复活
-          if (!inUseFresh) {
-            // 缓存不可作为"服务器没有此引用"的依据：保留本地行（本地优先，图标不灭），
-            // 不重入队也不丢弃；下一次新鲜拉取再决定补传/收敛。
-            merged.add(r);
-            ids.add(id3);
-            continue;
-          }
-          final file = '${r['file'] ?? ''}'.split('/').last;
-          final hasCopy = file.isNotEmpty && File('${root.path}/attachments/$file').existsSync();
-          if (!hasCopy) continue; // 真孤儿（无副本无法上传）：丢弃，本地计数不再虚高
-          // 只补传"曾经入过队"的引用（enqueueAttachmentUpload 在本地行写 queued=true）：
-          // 队列条目丢失/被误清 → 重新入队，下一轮同步补传收敛。
-          // 识别即挂载/未保存单据的本地登记没有该标记 → 绝不在这里补传：否则用户还没点保存，
-          // 图片就已上传到服务器（取消后残留指向不存在单据 id 的孤儿引用，各端反复下载）。
-          if (r['queued'] == true && !pendingUploads.contains(id3)) {
-            try {
-              final list = p.getStringList(kPendingUploadsKey) ?? [];
-              final entry = jsonEncode({'entity': r['entity'] ?? '', 'id': r['entity_id'] ?? '', 'fileName': file});
-              if (!list.contains(entry)) {
-                list.add(entry);
-                await p.setStringList(kPendingUploadsKey, list);
-              }
-            } catch (_) {}
-          }
-          merged.add(r);
-          ids.add(id3);
-        }
-        await LocalDb.putAll('attachment_refs', merged);
-      } catch (_) {}
-      // 墓碑清理：服务器 in-use 快照已不含该三元组 = 删除已同步确认（服务器引用行已删），
-      // 墓碑使命完成可清除（对齐参考实现 CouchDB 墓碑在复制确认后压缩）；仅清"服务器已无"
-      // 的墓碑——服务器仍下发说明删除还没传播完，墓碑继续挡复活
-      try {
-        final rows = await LocalDb.getAll(kDeletedAttachmentsStore);
-        for (final t in rows) {
-          final e = '${t['entity'] ?? ''}';
-          final i = '${t['entity_id'] ?? ''}';
-          final f = '${t['file'] ?? ''}';
-          if (e.isEmpty || i.isEmpty || f.isEmpty) continue;
-          if (!serverIds.contains('$e/$i/${f.split('/').last}')) {
-            await LocalDb.deleteOne(kDeletedAttachmentsStore, '$e/$i/$f');
-          }
-        }
-      } catch (_) {}
-      // in-use 已确认包含的待上传条目 → 从队列移除（上传成功且服务器已落引用行；
-      // 未含的保留在队列，下次合并保护继续生效——图标"添加后灭一次"根因修复）。
-      // 判定只用 serverIds（服务器在册），不用合并后的 refs——本地登记行不代表已上传。
-      try {
-        final p = await SharedPreferences.getInstance();
-        final list = p.getStringList(kPendingUploadsKey) ?? [];
-        if (list.isNotEmpty) {
-          final next = list.where((e) {
-            try {
-              final m = jsonDecode(e) as Map<String, dynamic>;
-              final id3 = '${m['entity'] ?? ''}/${m['id'] ?? ''}/${'${m['fileName'] ?? ''}'.split('/').last}';
-              return !serverIds.contains(id3);
-            } catch (_) {
-              return false; // 脏条目丢弃
-            }
-          }).toList();
-          if (next.length != list.length) {
-            await p.setStringList(kPendingUploadsKey, next);
-          }
-        }
-      } catch (_) {}
-    } catch (e) {
-      // 在用列表拉取失败：本地引用表保持旧值（不覆盖为 0），下次同步再刷新；
-      // 记日志便于定位"本地84/服务器95 不收敛"类问题（in-use 超时/网络失败都会静默走到这里）
-      appLog('sync', '在用附件列表拉取失败（本地引用表未刷新）: ${_friendlyError(e)}', level: 'error');
-      return;
-    }
-    if (inUse.isEmpty) return;
-    try {
+      final refs = await LocalDb.getAll('attachment_refs');
+      if (refs.isEmpty) return;
       final root = await getApplicationDocumentsDirectory();
+      final byFile = <String, String>{};
+      for (final r in refs) {
+        final file = '${r['file'] ?? ''}'.split('/').last;
+        if (file.isEmpty) continue;
+        final key = '${r['key'] ?? ''}'.isNotEmpty ? '${r['key']}' : 'taozhu/images/attachments/$file';
+        byFile.putIfAbsent(file, () => key);
+      }
+      if (byFile.isEmpty) return;
+      final missing = <MapEntry<String, String>>[];
+      for (final e in byFile.entries) {
+        if (!File('${root.path}/attachments/${e.key}').existsSync()) missing.add(e);
+      }
+      if (missing.isEmpty) return;
       var downloaded = 0;
-      // 多行引用同一文件（整单凭证=每行一行同内容引用）：同 key 只拉一次，各目录复用字节
-      final bytesCache = <String, List<int>>{};
-      Future<bool> one(Map<String, dynamic> a) async {
-        final entity = '${a['entity'] ?? ''}';
-        final id = '${a['id'] ?? ''}';
-        final file = '${a['file'] ?? ''}';
-        // 后端已规范化三元组，此处不再做 key 正则解析（此前前后端正则不一致会产生 // 空段路径）
-        if (entity.isEmpty || id.isEmpty || file.isEmpty) return false;
-        // 本地副本按内容存公共目录 attachments/{file}（file=md5.jpg；同图多实体共享一份，
-        // 对齐参考实现"同图一份物理文件"）；附件引用表仍按实体各一行（每个商品/单据算一个附件）
-        // 删除墓碑命中的三元组不下载：in-use 响应可能来自旧缓存/删除传播窗口，
-        // 刚删的附件不能因为一次全量刷新又被拉回本地（否则"删了又出现"）。
-        if (tombstones.contains('$entity/$id/$file')) return false;
+      Future<bool> one(MapEntry<String, String> e) async {
+        final file = e.key;
+        final key = e.value;
         final target = File('${root.path}/attachments/$file');
-        if (target.existsSync()) return false; // 已有副本（同图共享）
-        final key = a['key'] ?? '$entity/$id/$file';
         Object? lastError;
         for (var attempt = 0; attempt < 3; attempt++) {
           try {
-            final bytes = bytesCache[key] ??
-                await Api.instance.getRaw('/attachments/$key').timeout(const Duration(seconds: 12));
+            final bytes = await Api.instance.getRaw('/attachments/$key').timeout(const Duration(seconds: 12));
             if (bytes.isNotEmpty) {
-              bytesCache[key] = bytes;
               if (!target.parent.existsSync()) target.parent.createSync(recursive: true);
               await target.writeAsBytes(bytes);
               return true;
             }
-          } catch (e) {
-            lastError = e;
+          } catch (err) {
+            lastError = err;
             if (attempt < 2) await Future.delayed(Duration(seconds: 1 << attempt));
           }
         }
-        // 单张失败跳过：下次同步再补；404（云端文件已删/引用残留）→ 顺手清除本地在用引用行，
-        // 避免本地表把坏引用当在用（清理页误判）——服务端 in-use 已自愈，下一轮全量刷新不再下发
-        appLog('sync', '附件下载失败 $entity/$id/$file: $lastError', level: 'error');
-        if ('$lastError'.contains('404')) {
-          try {
-            await LocalDb.deleteOne('attachment_refs', '$entity/$id/$file');
-          } catch (_) {}
-        }
+        // 单张失败跳过：下次同步再补（本地引用保留，可能只是网络抖动；
+        // 云端文件确实缺失的坏引用由服务端悬空引用自愈清理）
+        appLog('sync', '附件下载失败 $file: $lastError', level: 'error');
         return false;
       }
-      // 并发 4 分批下载（对齐参考同步引擎下载策略）
       var idx = 0;
-      while (idx < inUse.length) {
-        final batch = inUse.skip(idx).take(4).toList();
+      while (idx < missing.length) {
+        final batch = missing.skip(idx).take(4).toList();
         final results = await Future.wait(batch.map(one));
         downloaded += results.where((r) => r).length;
         idx += 4;
       }
       if (downloaded > 0) {
-        appLog('sync', '已补齐在用附件本地副本 $downloaded 张', level: 'info');
+        appLog('sync', '已补齐附件本地副本 $downloaded 张', level: 'info');
         // 下载完成通知页面重读本地附件（账本图标/缩略图即时显示，不必手动刷新/多次同步）
         version.notifyListeners();
       }
@@ -465,30 +264,29 @@ class SyncService {
     required String fileName,
   }) async {
     if (kIsWeb) return; // Web 无本地副本，页面直传云端
+    // ① 本地引用表先登记：图标/计数无需等上传+同步（本地优先：离线添加也立即可见）。
+    // 必须先于待传队列写入——上传前过滤按本地引用行判定待传条目是否失效，
+    // 队列条目存在时引用行必须已存在，否则并发同步会把它误判成"已删"清掉。
+    // 行 id 用 entity/id/fileName（与 /sync/full attachments 的 id 拼法一致，幂等覆盖）；
+    // key 按新格式内容 key 命名（同图一份；旧库/存量格式由全量同步以服务器真实 key 刷新覆盖）
     try {
-      final p = await SharedPreferences.getInstance();
-      final list = p.getStringList(kPendingUploadsKey) ?? [];
-      final entry = jsonEncode({'entity': entity, 'id': id, 'fileName': fileName});
-      if (list.contains(entry)) return;
-      list.add(entry);
-      await p.setStringList(kPendingUploadsKey, list);
-    } catch (_) {}
-    // 本地引用表立即登记：图标/计数无需等上传+同步（本地优先：离线添加也立即可见）。
-    // 行 id 用 entity/id/fileName（与同步全量刷新 putAll 的 id 拼法一致，幂等覆盖）；
-    // key 按新格式内容 key 命名（同图一份；旧库/存量格式由同步以服务器真实 key 刷新覆盖）
-    try {
-      // 用户删除过该附件又再次添加：删除墓碑作废（新添加生效，不能再挡本次挂载）
-      await clearTombstone(entity: entity, id: id, file: fileName);
       await LocalDb.upsertOne('attachment_refs', {
         'id': '${entity.trim()}/${id.trim()}/${fileName.trim()}',
         'entity': entity.trim(),
         'entity_id': id.trim(),
         'file': fileName.trim(),
         'key': 'taozhu/images/attachments/$fileName',
-        // 标记"曾入过队"：downloadInUseAttachments 的本地独有收敛只补传这类引用；
-        // 识别即挂载/未保存单据的本地登记没有该标记 → 提交前不会被提前上传（防孤儿引用）。
-        'queued': true,
       });
+    } catch (_) {}
+    // ② 待上传队列登记
+    try {
+      final p = await SharedPreferences.getInstance();
+      final list = p.getStringList(kPendingUploadsKey) ?? [];
+      final entry = jsonEncode({'entity': entity, 'id': id, 'fileName': fileName});
+      if (!list.contains(entry)) {
+        list.add(entry);
+        await p.setStringList(kPendingUploadsKey, list);
+      }
     } catch (_) {}
     version.notifyListeners(); // 账本附件图标计数/列表即时联动（无需等下一次同步）
     // 即时上传：添加附件后立即触发一轮上传（不再等手动同步才传）——
@@ -499,38 +297,37 @@ class SyncService {
     }
   }
 
-  /// 记录附件删除墓碑（本地持久化）：删除附件/删行/删单后写入 {entity, entity_id, file}，
-  /// pull 全量刷新会先剔除墓碑命中的三元组——删除永胜，不会被旧快照复活。
-  /// 同实体同文件被用户重新添加（enqueueAttachmentUpload）时清除墓碑（新添加=原删除作废）。
-  /// 服务器确认删除（in-use 快照已无该三元组）后由 downloadInUseAttachments 清理墓碑。
-  static Future<void> tombstoneDeletedAttachment({
-    required String entity,
-    required String id,
-    required String file,
-  }) async {
+  /// 待推送的附件删除变更三元组（entity/entity_id/basename）：fullSync 覆盖本地引用表时
+  /// 跳过它们（本端 echo 被 pull 过滤，收不到自己的删除变更，不跳会复活本地已删引用）。
+  static Future<Set<String>> _pendingAttachmentDeleteTriples() async {
+    final out = <String>{};
+    if (kIsWeb) return out;
     try {
-      if (kIsWeb) return; // Web 无本地库：直连服务器删除，无本地快照复活窗口
-      final f = file.split('/').last;
-      if (f.isEmpty) return;
-      await LocalDb.upsertOne(kDeletedAttachmentsStore, {
-        'id': '$entity/$id/$f',
-        'entity': entity,
-        'entity_id': id,
-        'file': f,
-        'deleted_at': DateTime.now().toIso8601String(),
-      });
+      for (final ch in await LocalDb.getPendingChanges()) {
+        if ('${ch['entity_type'] ?? ''}' != 'attachment') continue;
+        if ('${ch['action'] ?? ''}'.toLowerCase() != 'delete') continue;
+        final p = ch['payload'];
+        if (p is! Map) continue;
+        final e = '${p['entity'] ?? ''}';
+        final i = '${p['id'] ?? p['entity_id'] ?? ''}';
+        final key = '${p['file_key'] ?? p['key'] ?? ''}';
+        final f = '${p['file'] ?? key.split('/').last}'.split('/').last;
+        if (e.isNotEmpty && i.isNotEmpty && f.isNotEmpty) out.add('$e/$i/$f');
+      }
     } catch (_) {}
+    return out;
   }
 
-  /// 上传入队：同步移除同三元组删除墓碑（用户删除后又重新添加 = 删除作废，新添加生效）
-  static Future<void> clearTombstone({
-    required String entity,
-    required String id,
-    required String file,
-  }) async {
-    try {
-      await LocalDb.deleteOne(kDeletedAttachmentsStore, '$entity/$id/${file.split('/').last}');
-    } catch (_) {}
+  /// 仍在推送队列里的附件删除变更对应的实体集合（"entity/id"）：
+  /// 本地已删但云端引用还没删的窗口期，页面合成云端计数时跳过这些实体（防图标复活）。
+  /// 替代已废弃的 deleted_attachments 墓碑表（beecount 模式：待推送队列即本地意图）。
+  static Future<Set<String>> pendingAttachmentDeleteEntities() async {
+    final out = <String>{};
+    for (final t in await _pendingAttachmentDeleteTriples()) {
+      final parts = t.split('/');
+      if (parts.length >= 3) out.add('${parts[0]}/${parts[1]}');
+    }
+    return out;
   }
 
   /// 删除附件时调用：从待上传队列移除对应条目（否则已删引用会在下次上传时"复活"——
@@ -553,7 +350,7 @@ class SyncService {
   /// 未保存单据取消（记单页 dispose）：清理本单全部附件引用/本地副本/待传队列，
   /// 并对**已上传到云端**的引用入队 delete 变更（离线可重试）——否则服务器残留指向
   /// "从未保存的单据 id"的孤儿引用：in-use 永远算在用、各端反复下载、孤儿扫描也不清理。
-  /// 识别即挂载但从未入队的图（queued 标记缺失）不会上传，这里同样按其本地引用清理。
+  /// 未保存单据取消时按本地引用清理本单附件（从未入队的识别图同样清理）。
   static Future<void> discardUnsavedOrderAttachments(String entity, String id) async {
     if (kIsWeb) return;
     try {
@@ -576,8 +373,6 @@ class SyncService {
             : 'taozhu/images/attachments/$file';
         await LocalDb.deleteOne('attachment_refs', '$entity/$id/$file');
         await removePendingUpload(entity: entity, id: id, fileName: file);
-        // 墓碑：封锁 in-use 全量刷新 / pull upsert 把该三元组写回本地
-        await tombstoneDeletedAttachment(entity: entity, id: id, file: file);
         // 云端已上传的引用 → 入队删除（attachment delete 变更，离线可重试）；
         // 入队失败（本地只读等）→ 直连兜底删除
         try {
@@ -652,7 +447,7 @@ class SyncService {
     }
   }
 
-  /// 离线恢复：按本地快照重建单据/明细/附件引用（清墓碑），标记 restored_pending。
+  /// 离线恢复：按本地快照重建单据/明细/附件引用，标记 restored_pending。
   /// 联网后 reconcileTrash() 调服务端 restore（进货批次账等由服务端重放，成本口径正确）。
   static Future<void> restoreLocalVoid(String trashId) async {
     if (kIsWeb) return;
@@ -692,7 +487,6 @@ class SyncService {
           'file': file,
           'key': '${a['key'] ?? 'taozhu/images/attachments/$file'}',
         });
-        await clearTombstone(entity: e, id: eid, file: file);
       }
       await LocalDb.upsertOne(_voidedStore, {...snap, 'state': 'restored_pending'});
       version.notifyListeners();
@@ -818,78 +612,32 @@ class SyncService {
     } catch (_) {}
   }
 
-  /// 上传前过滤"实体已从本地库删除"的残留待传条目：行/单被删（删行重录/删单/他端删除已同步）后，
-  /// 其附件引用若无本地实体支撑，重传只会让服务器引用"删了又复活"（in-use 自愈再删=无限循环）。
-  /// 本地库是权威：本地没有该实体 = 不该再上传。仅返回仍有效的条目（并同步把失效条目清出队列）。
+  /// 上传前过滤失效的待传条目：本地引用行已不存在（附件已删 / 删行删单 / 取消未保存单据都会清引用行）
+  /// → 该条目不该再上传（否则已删附件被上传复活）。新建未保存单据/行添加附件时已写本地引用行 →
+  /// 不会被误判（不再依赖已废弃的删除墓碑）。仅返回仍有效的条目（并同步把失效条目清出队列）。
   static Future<List<String>> _filterStalePendingUploads(List<String> entries) async {
     if (kIsWeb) return entries;
     try {
-      final saleIds = <String>{};
-      final saleLineIds = <String>{};
-      final purchaseIds = <String>{};
-      final purchaseLineIds = <String>{};
-      final payIds = <String>{};
-      try {
-        for (final s in await LocalDb.getAll('sale_items')) {
-          final oid = '${s['sale_id'] ?? ''}';
-          final rid = '${s['id'] ?? ''}';
-          if (oid.isNotEmpty) saleIds.add(oid);
-          if (rid.isNotEmpty) saleLineIds.add(rid);
-        }
-        for (final p in await LocalDb.getAll('purchase_items')) {
-          final oid = '${p['purchase_id'] ?? ''}';
-          final rid = '${p['id'] ?? ''}';
-          if (oid.isNotEmpty) purchaseIds.add(oid);
-          if (rid.isNotEmpty) purchaseLineIds.add(rid);
-        }
-        for (final p in await LocalDb.getAll('payments')) {
-          final pid = '${p['id'] ?? ''}';
-          if (pid.isNotEmpty) payIds.add(pid);
-        }
-      } catch (_) {}
-      // 本地库为空（从未同步/全新设备）→ 不做过滤（宁留勿丢：可能实体在服务器尚未拉回）
-      if (saleIds.isEmpty && saleLineIds.isEmpty && purchaseIds.isEmpty &&
-          purchaseLineIds.isEmpty && payIds.isEmpty) {
-        return entries;
+      final localRefIds = <String>{};
+      for (final r in await LocalDb.getAll('attachment_refs')) {
+        final e = '${r['entity'] ?? ''}';
+        final i = '${r['entity_id'] ?? ''}';
+        final f = '${r['file'] ?? ''}'.split('/').last;
+        if (e.isNotEmpty && i.isNotEmpty && f.isNotEmpty) localRefIds.add('$e/$i/$f');
       }
+      // 本地引用表为空（从未同步/库被清）→ 不做过滤（宁留勿丢：可能实体/引用尚未拉回）
+      if (localRefIds.isEmpty) return entries;
       final stale = <String>[];
       final kept = <String>[];
-      // 删除墓碑：实体仍在但附件已被删（删附件未删行）的残留条目也不传——否则重传复活引用
-      final tomb = <String>{};
-      try {
-        for (final t in await LocalDb.getAll(kDeletedAttachmentsStore)) {
-          final e = '${t['entity'] ?? ''}';
-          final i = '${t['entity_id'] ?? ''}';
-          final f = '${t['file'] ?? ''}';
-          if (e.isNotEmpty && i.isNotEmpty && f.isNotEmpty) tomb.add('$e/$i/${f.split('/').last}');
-        }
-      } catch (_) {}
       for (final entry in entries) {
         try {
           final m = jsonDecode(entry) as Map<String, dynamic>;
-          final e = '${m['entity'] ?? ''}';
-          final i = '${m['id'] ?? ''}';
-          final f = '${'${m['fileName'] ?? ''}'.split('/').last}';
-          final exists = switch (e) {
-            'sale' => saleIds.contains(i),
-            'sale_item' => saleLineIds.contains(i),
-            'purchase' => purchaseIds.contains(i),
-            'purchase_item' => purchaseLineIds.contains(i),
-            'payment' => payIds.contains(i),
-            _ => true, // 未知实体类型：保留
-          };
-          // 仅在「实体已不在本地库 且 存在删除墓碑」时视为已删除，移出待传并清本地引用行。
-          // 新建未保存的单据（本地库尚无该单/行记录）没有删除墓碑 → 保留，否则编辑中刚挂上的
-          // 附件会被误删（用户「扫描图片后附件没了」根因：新单尚无 sale_items 行，saleIds 不含该单 id）。
-          // 真正的删除都会写墓碑（cleanupLocalAttachmentsOf / 他端删除同步），且删除时已清待传队列。
-          if (exists || !tomb.contains('$e/$i/$f')) {
+          final triple = '${m['entity'] ?? ''}/${m['id'] ?? ''}/${'${m['fileName'] ?? ''}'.split('/').last}';
+          if (localRefIds.contains(triple)) {
             kept.add(entry);
           } else {
             stale.add(entry);
-            appLog('sync', '附件队列清理：实体已删除或已有删除墓碑，移除待传 $e/$i/$f', level: 'info');
-            try {
-              await LocalDb.deleteOne('attachment_refs', '$e/$i/$f');
-            } catch (_) {}
+            appLog('sync', '附件队列清理：本地引用已不存在，移除待传 $triple', level: 'info');
           }
         } catch (_) {
           kept.add(entry); // 脏条目保留让原有解析逻辑处理
@@ -1141,6 +889,58 @@ class SyncService {
       await LocalDb.putAll('stocks', stockRows.cast<Map<String, dynamic>>());
       await LocalDb.putAll('loss_records', lossRows.cast<Map<String, dynamic>>());
       await LocalDb.putAll('stock_adjustments', adjRows.cast<Map<String, dynamic>>());
+      // 附件引用（beecount 模式）：全量同步用服务器结构化引用（/sync/full attachments）重建本地
+      // attachment_refs；此后由变更流（attachment upsert/delete）+ 本机增删维护，不再靠
+      // /attachments/in-use 全量覆盖，也不需要删除墓碑。
+      // 旧版服务端没有该字段（null）→ 保留本地旧引用表不动。
+      final rawAttach = d['attachments'];
+      if (rawAttach is List) {
+        final attachRows = <Map<String, dynamic>>[];
+        final attachIds = <String>{};
+        for (final raw in rawAttach) {
+          if (raw is! Map) continue;
+          final e = '${raw['entity'] ?? ''}';
+          final eid = '${raw['entity_id'] ?? ''}';
+          final key = '${raw['key'] ?? ''}';
+          final file = '${raw['file'] ?? key.split('/').last}'.split('/').last;
+          if (e.isEmpty || eid.isEmpty || file.isEmpty) continue;
+          final id = '$e/$eid/$file';
+          if (!attachIds.add(id)) continue;
+          attachRows.add({
+            'id': id,
+            'entity': e,
+            'entity_id': eid,
+            'file': file,
+            'key': key.isNotEmpty ? key : 'taozhu/images/attachments/$file',
+          });
+        }
+        // 本地待推送的附件删除变更：服务器引用还在，但本端已删且自己的 echo 被 pull 过滤
+        // 收不到 → 覆盖时会把它重新写回本地表（附件图标复活），必须跳过
+        try {
+          final delTriples = await _pendingAttachmentDeleteTriples();
+          if (delTriples.isNotEmpty) {
+            attachRows.removeWhere((r) => delTriples.contains('${r['entity']}/${r['entity_id']}/${r['file']}'));
+          }
+        } catch (_) {}
+        // 本地待上传的附件（还没传成功，服务器列表没有）覆盖后补回，别丢
+        try {
+          final pp = await SharedPreferences.getInstance();
+          final pend = (pp.getStringList(kPendingUploadsKey) ?? [])
+              .map((e) => jsonDecode(e))
+              .whereType<Map<String, dynamic>>()
+              .map((m) => '${m['entity'] ?? ''}/${m['id'] ?? ''}/${'${m['fileName'] ?? ''}'.split('/').last}')
+              .toSet();
+          if (pend.isNotEmpty) {
+            for (final r in await LocalDb.getAll('attachment_refs')) {
+              final id = '${r['entity'] ?? ''}/${r['entity_id'] ?? ''}/${'${r['file'] ?? ''}'.split('/').last}';
+              if (!pend.contains(id) || attachIds.contains(id)) continue;
+              attachIds.add(id);
+              attachRows.add(r);
+            }
+          }
+        } catch (_) {}
+        await LocalDb.putAll('attachment_refs', attachRows);
+      }
       // 合并回写：本地未推送的 upsert（服务器没有/旧值）以本地版本覆盖，离线录入不丢
       for (final e in pendingLocal.entries) {
         if (e.value.isEmpty) continue;
@@ -1246,13 +1046,11 @@ class SyncService {
                     try {
                       await removePendingUpload(entity: pEntity, id: pId, fileName: baseFile);
                     } catch (_) {}
-                    // 同步删除本地引用行 + **写删除墓碑**（不能删墓碑）：同一次同步第④步
-                    // downloadInUseAttachments 可能命中 5 分钟旧 in-use 缓存，快照里仍有该三元组，
-                    // 没有墓碑会被 putAll 写回 → 已删附件短暂"复活"（用户看到删了又出现）。
+                    // 同步删除本地引用行（beecount 模式：本地表由变更流增量维护，
+                    // 不再被 in-use 全量覆盖 → 无需墓碑防复活）
                     try {
                       await LocalDb.deleteOne('attachment_refs', '$pEntity/$pId/$baseFile');
                     } catch (_) {}
-                    await tombstoneDeletedAttachment(entity: pEntity, id: pId, file: baseFile);
                     // 本地副本清理：平铺目录 attachments/{file}（同图一份）在该文件无其他引用
                     // 且不在待上传队列时才删；历史嵌套目录（attachments/{entity}/{id}/{file}）一并清
                     try {
@@ -1294,10 +1092,6 @@ class SyncService {
                       'file': file,
                       'key': key,
                     });
-                    // 同三元组曾被本端删除（墓碑）：他端重新上传 = 删除作废，清墓碑防被过滤
-                    try {
-                      await clearTombstone(entity: entity, id: eid, file: file);
-                    } catch (_) {}
                     await _invalidateInUseCache();
                   }
                 }
@@ -1687,12 +1481,19 @@ class SyncService {
     required Map<String, dynamic> payload,
   }) async {
     if (kIsWeb) return;
+    // 单据/明细/收款 payload 不带附件列表：附件引用由 attachment 变更流 + /sync/full attachments
+    // 维护；本地旧记录若还残留历史 attachments 字段，原样推回会被服务端当"期望全集"差集误删新附件
+    Map<String, dynamic> data = payload;
+    if (payload.containsKey('attachments') &&
+        const ['sale', 'purchase', 'payment', 'sale_item', 'purchase_item'].contains(entityType)) {
+      data = Map<String, dynamic>.from(payload)..remove('attachments');
+    }
     await LocalDb.addPendingChange({
       'id': DateTime.now().microsecondsSinceEpoch,
       'entity_type': entityType,
       'entity_sync_id': entitySyncId,
       'action': action,
-      'payload': payload,
+      'payload': data,
       'updated_at': DateTime.now().toUtc().toIso8601String(),
     });
     _schedulePush();
@@ -2063,9 +1864,6 @@ class SyncService {
             // 本地待上传队列同步移除（同实体同文件）：删除该实体后其附件不得再上传复活
             await removePendingUpload(
                 entity: entityType, id: id, fileName: f.split('/').last);
-            // 删除墓碑：删行/删单路径同样写墓碑（覆盖"删行后行级引用被 pull 快照写回"窗口）
-            await tombstoneDeletedAttachment(
-                entity: entityType, id: id, file: f.split('/').last);
           }
         }
       }

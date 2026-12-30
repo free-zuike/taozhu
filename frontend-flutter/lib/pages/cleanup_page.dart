@@ -45,13 +45,11 @@ class _CleanupPageState extends State<CleanupPage> {
   List<_CacheFile> _files = [];
   bool _loading = true;
   bool _busy = false;
-  /// 服务器在用附件信息拉取失败（在线判定不可用→本地扫描按保守目录级，可能扫不出同目录部分孤儿）
-  bool _inUseFailed = false;
   /// 本地附件副本统计（用于数字透明展示：用户"本地 6 / 服务器 2"对不上时能直接看到差异）
   int _localAttachAll = 0;
   int _localAttachInUse = 0;
   int _localAttachOrphan = 0;
-  /// 本地附件引用表条数（同步建立；在线拉取刷新）
+  /// 本地附件引用表条数（同步维护：/sync/full + attachment 变更流）
   int _localRefCount = 0;
 
   @override
@@ -179,149 +177,47 @@ class _CleanupPageState extends State<CleanupPage> {
         await scan(await getDownloadsDirectory());
         await scan(await getTemporaryDirectory());
       }
-      // 附件本地副本（attachments/{entity}/{id}/ 目录）：随账号下载的图片缓存。
-      // **只列"孤儿"附件**——服务器/本地库已无对应单据或明细行的副本（单据删除后残留）才可清理；
-      // 使用中的图片（对应出货/进货/收款或其明细行仍存在）不列出，防止误删。
-      // "在用"判断：服务器在用单据（权威）+ 本地库镜像**并集**，两者任一匹配即视为在用；
-      // 确保本地库 id 与附件目录不一致时服务器仍能兜底，使用中凭证绝不误列。
+      // 附件本地副本（attachments/{file} 平铺，同图一份）：随账号同步下载的图片缓存。
+      // **只列"孤儿"附件**——本地引用表（attachment_refs）里没有任何引用的副本才可清理；
+      // 在使用中的图片不列出，防止误删。引用表由同步（/sync/full attachments + attachment
+      // 变更流 + 本机增删）维护，本页只读本地表，不再在线拉取覆盖本地引用（beecount 模式）。
       if (!kIsWeb) {
-        final inUse = <String, Set<String>>{};
-        void addUse(String entity, String id) {
-          if (id.isEmpty) return;
-          (inUse[entity] ??= {}).add(id);
-        }
-        // ① 本地库镜像（离线权威）
-        var localHasData = false;
-        try {
-          final sales = await LocalDb.getAll('sales');
-          localHasData = localHasData || sales.isNotEmpty;
-          for (final s in sales) {
-            addUse('sale', '${s['id'] ?? ''}');
-            for (final it in ((s['items'] as List?) ?? [])) {
-              addUse('sale_item', '${(it as Map)['id'] ?? ''}');
+        Future<({Set<String> names, int count})> readRefs() async {
+          final names = <String>{};
+          var count = 0;
+          try {
+            final rows = await LocalDb.getAll('attachment_refs');
+            count = rows.length;
+            for (final r in rows) {
+              final file = '${r['file'] ?? ''}'.split('/').last;
+              if (file.isNotEmpty) names.add(file);
             }
-          }
-        } catch (_) {}
-        try {
-          final purchases = await LocalDb.getAll('purchases');
-          localHasData = localHasData || purchases.isNotEmpty;
-          for (final p in purchases) {
-            addUse('purchase', '${p['id'] ?? ''}');
-            for (final it in ((p['items'] as List?) ?? [])) {
-              addUse('purchase_item', '${(it as Map)['id'] ?? ''}');
-            }
-          }
-        } catch (_) {}
-        try {
-          final pays = await LocalDb.getAll('payments');
-          localHasData = localHasData || pays.isNotEmpty;
-          for (final p in pays) {
-            addUse('payment', '${p['id'] ?? ''}');
-          }
-        } catch (_) {}
-        // ② 服务器在用单据（权威补充：无论本地库是否有数据都拉取并集，防本地库 id 不匹配误判）
-        var serverHasData = false;
-        try {
-          final results = await Future.wait([
-            Api.instance.get('/sales?limit=5000').timeout(const Duration(seconds: 8)),
-            Api.instance.get('/purchases?limit=5000').timeout(const Duration(seconds: 8)),
-            Api.instance.get('/payments?limit=5000').timeout(const Duration(seconds: 8)),
-          ]);
-          final sales = ((results[0]['sales'] as List?) ?? []);
-          serverHasData = serverHasData || sales.isNotEmpty;
-          for (final s in sales) {
-            final sm = s as Map;
-            addUse('sale', '${sm['id'] ?? ''}');
-            for (final it in ((sm['items'] as List?) ?? [])) {
-              addUse('sale_item', '${(it as Map)['id'] ?? ''}');
-            }
-          }
-          final purchases = ((results[1]['purchases'] as List?) ?? []);
-          serverHasData = serverHasData || purchases.isNotEmpty;
-          for (final p in purchases) {
-            final pm = p as Map;
-            addUse('purchase', '${pm['id'] ?? ''}');
-            for (final it in ((pm['items'] as List?) ?? [])) {
-              addUse('purchase_item', '${(it as Map)['id'] ?? ''}');
-            }
-          }
-          final pays = ((results[2]['payments'] as List?) ?? []);
-          serverHasData = serverHasData || pays.isNotEmpty;
-          for (final p in pays) {
-            addUse('payment', '${(p as Map)['id'] ?? ''}');
-          }
-        } catch (_) {}
-        // ③ 本地附件引用表（参考实现范式：本地 transaction_attachments 表 file_name 集合判定，
-        // 不依赖网络/服务器——同步时 downloadInUseAttachments 已把服务器在用三元组持久化到
-        // 本地 attachment_refs store；此处读本地表做 basename 集合，离线/在线都可靠）。
-        final localRefs = <String>{}; // basename 集合（参考实现：SELECT DISTINCT file_name）
-        final localRefsFull = <String>{}; // "entity/id/file" 三元组（辅助判断同目录部分孤儿）
-        try {
-          final rows = await LocalDb.getAll('attachment_refs');
-          for (final r in rows) {
-            final entity = '${r['entity'] ?? ''}';
-            final id = '${r['entity_id'] ?? ''}';
-            final file = '${r['file'] ?? ''}';
-            if (file.isEmpty) continue;
-            localRefs.add(file);
-            if (entity.isNotEmpty && id.isNotEmpty) {
-              localRefsFull.add('$entity/$id/$file');
-            }
-          }
-        } catch (_) {}
-        // 在线时刷新本地引用表（服务器在用三元组权威；失败静默保留本地旧表——本地表仍可靠）
-        try {
-          final du = await Api.instance.get('/attachments/in-use').timeout(const Duration(seconds: 25));
-          final rows = ((du['attachments'] as List?) ?? [])
-              .cast<Map<String, dynamic>>()
-              .map((a) => {
-                    'id': '${a['entity'] ?? ''}/${a['id'] ?? ''}/${a['file'] ?? ''}',
-                    'entity': a['entity'] ?? '',
-                    'entity_id': a['id'] ?? '',
-                    'file': a['file'] ?? '',
-                    // 保留服务器真实 key（旧格式含实体段）：缺失时附件查看器/删除会按新格式重构 key，
-                    // 匹配不到旧格式引用行 → 删不掉云端引用（本地/服务器计数永久对不上）
-                    'key': a['key'] ?? '',
-                  })
-              .where((r) => r['entity'] != '' && r['entity_id'] != '' && r['file'] != '')
-              .toList();
-          if (rows.isNotEmpty) {
-            await LocalDb.putAll('attachment_refs', rows);
-            localRefs
-              ..clear()
-              ..addAll(rows.map((r) => '${r['file']}'));
-            localRefsFull
-              ..clear()
-              ..addAll(rows.map((r) => '${r['entity']}/${r['entity_id']}/${r['file']}'));
-          }
-          _inUseFailed = false;
-        } catch (_) {
-          _inUseFailed = true;
+          } catch (_) {}
+          return (names: names, count: count);
         }
         // 僵尸附件引用清理（引用目标实体不存在=识别取消残留等）：先清引用行，随后孤儿扫描可删对应文件
         // ——"存储清理扫不到"根因（引用表还有垃圾行=不算孤儿）
         try {
           await SyncService.cleanupOrphanLocalAttachments();
         } catch (_) {}
+        final refs = await readRefs();
+        final localRefs = refs.names;
+        _localRefCount = refs.count;
         final root = await getApplicationDocumentsDirectory();
         final att = Directory('${root.path}/attachments');
         // 本地副本统计：全部本地附件文件数（含在用+孤儿）——同步面板/用户"本地 6"口径
         var localAttachAll = 0;
         var localAttachOrphan = 0;
         var localAttachInUse = 0;
-        // 扫描整个 attachments/ 目录（同图一份平铺存储 attachments/{file}，file=md5 文件名）：
-        // 本地引用表非空即可判定（无论在线/离线）；表空且在线拉取也失败才保守跳过（宁可不清理不误删）。
-        if (await att.exists() && (localRefs.isNotEmpty || localHasData || serverHasData)) {
+        // 扫描 attachments/ 目录（同图一份平铺存储 attachments/{file}）：
+        // 引用表为空时全部按在用（宁留勿误删）
+        if (await att.exists()) {
           await for (final f in att.list(followLinks: false)) {
             if (f is! File) continue;
             final fileName = f.uri.pathSegments.last;
             if (fileName.isEmpty) continue;
             localAttachAll++;
-            // 在用判定（对齐参考实现 scanFileOrphanAttachments：本地引用表 basename 集合判定）。
-            final refTableReady = localRefs.isNotEmpty || localRefsFull.isNotEmpty;
-            final fileInUse = !refTableReady
-                ? true
-                : localRefsFull.contains(fileName) || localRefs.contains(fileName);
+            final fileInUse = localRefs.isEmpty || localRefs.contains(fileName);
             if (fileInUse) {
               localAttachInUse++;
             } else {
@@ -512,17 +408,10 @@ class _CleanupPageState extends State<CleanupPage> {
                   if (!kIsWeb) ...[
                     const SizedBox(height: 4),
                     Text(
-                      _localAttachAll == 0 && !_inUseFailed
-                          ? '附件副本：本地目录无文件（同步后会自动下载在用附件）'
+                      _localAttachAll == 0
+                          ? '附件副本：本地目录无文件（同步后会自动下载附件）'
                           : '附件副本：本地共 $_localAttachAll 张（在用 $_localAttachInUse · 可清理 $_localAttachOrphan · 引用表 $_localRefCount 条）',
                       style: TextStyle(fontSize: 12, color: _localAttachOrphan > 0 ? c.warning : c.textSub, fontWeight: FontWeight.w600),
-                    ),
-                  ],
-                  if (_inUseFailed && !kIsWeb) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      '⚠ 服务器在用附件信息获取失败，附件扫描已降级为保守判定（同目录部分孤儿可能不列出），请下拉重试',
-                      style: TextStyle(fontSize: 11, color: c.warning),
                     ),
                   ],
                 ],

@@ -358,7 +358,7 @@ class _SyncPanelPageState extends State<SyncPanelPage> {
       final root = await getApplicationDocumentsDirectory();
       final dir = Directory('${root.path}/attachments');
       if (dir.existsSync()) await dir.delete(recursive: true);
-      // 引用表由 downloadInUseAttachments 每轮同步全量刷新（putAll），无需手动清
+      // 本地引用表保留（同步按本地引用补缺文件：删目录后本轮会把缺失副本全部重新下载）
       await SyncService.sync(manual: true).timeout(const Duration(seconds: 60));
     } catch (_) {
     } finally {

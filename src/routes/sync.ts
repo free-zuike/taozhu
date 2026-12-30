@@ -419,10 +419,24 @@ syncRouter.get('/full', async (c) => {
     return isStaff ? { ...r, price: 0, amount: 0 } : r;
   });
 
+  // 附件引用（结构化，beecount 模式）：全量同步据此重建本地 attachment_refs（首同步/重装/重置）。
+  // 此后本地引用由变更流（attachment upsert/delete）与本地增删维护，不再靠 /attachments/in-use
+  // 全量覆盖本地表（那套做法需要删除墓碑防复活，已废弃）。
+  const attachmentRefRows = await db.prepare(
+    'SELECT entity, entity_id, file_key FROM attachment_refs ORDER BY entity, entity_id, file_key',
+  ).all<{ entity: string; entity_id: string; file_key: string }>();
+  const attachments = attachmentRefRows.results.map((r) => ({
+    entity: r.entity,
+    entity_id: r.entity_id,
+    file: r.file_key.split('/').pop() ?? '',
+    key: r.file_key,
+  }));
+
   return c.json({ clients, items, categories, payment_accounts, price_groups,
     // 去单据化主结构：行级商品记录数组（前端 fullSync 主读数），sales/purchases 整单仅作兼容
     sale_items: saleItems.results, purchase_items: purchaseItems.results,
-    sales, purchases, payments, stocks, loss_records: losses, stock_adjustments: adjustments, server_cursor: await maxCursor(db) });
+    sales, purchases, payments, stocks, loss_records: losses, stock_adjustments: adjustments,
+    attachments, server_cursor: await maxCursor(db) });
 });
 
 // GET /sync/stats — 服务器端各实体计数 + 变更流游标（同步状态面板/差异诊断用）

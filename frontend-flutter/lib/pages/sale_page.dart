@@ -246,7 +246,6 @@ class _SalePageState extends State<SalePage> {
       _pendingPhoto = bytes; // 兼容标记（log/UI 判断有识别图）
       _pendingGroups.add({'file': fileName, 'rowIds': <String>[]});
       // 单据级挂载一份（_saleId=客户端生成正式 id，提交前后不变）
-      await SyncService.clearTombstone(entity: 'sale', id: _saleId, file: fileName);
       await LocalDb.upsertOne('attachment_refs', {
         'id': 'sale/$_saleId/$fileName',
         'entity': 'sale',
