@@ -156,6 +156,31 @@ describe('账号自助修改（/auth/profile）', () => {
     // 未登录不可读头像
     expect((await call(env, 'GET', '/api/v1/auth/avatar')).status).toBe(401);
   });
+
+  it('成员管理头像：/users 带 has_avatar/avatar_version；/auth/avatar/:id 可读他人头像（支持 query token）', async () => {
+    const c = await call(env, 'POST', '/api/v1/users', token, { username: 'staff@shop.com', password: 'staff123', role: 'staff' });
+    const { id: staffId } = (await c.json()) as { id: string };
+    const login = await call(env, 'POST', '/api/v1/auth/login', undefined, { username: 'staff@shop.com', password: 'staff123' });
+    const st = ((await login.json()) as { token: string }).token;
+    await call(env, 'POST', '/api/v1/auth/avatar', st, photoForm(), true);
+    // 账号列表返回头像状态（老板可见）
+    const list = (await (await call(env, 'GET', '/api/v1/users', token)).json()) as {
+      users: Array<{ id: string; has_avatar?: boolean; avatar_version?: number }>;
+    };
+    const row = list.users.find((u) => u.id === staffId)!;
+    expect(row.has_avatar).toBe(true);
+    expect(row.avatar_version ?? 0).toBeGreaterThan(0);
+    // 老板读店员头像（header token）
+    const read = await call(env, 'GET', `/api/v1/auth/avatar/${staffId}`, token);
+    expect(read.status).toBe(200);
+    expect(new Uint8Array(await read.arrayBuffer())).toEqual(new Uint8Array([0xff, 0xd8, 0xff, 0x00]));
+    // query token（小程序/Web image 组件场景）
+    const readQ = await call(env, 'GET', `/api/v1/auth/avatar/${staffId}?token=${encodeURIComponent(token)}`);
+    expect(readQ.status).toBe(200);
+    // 未登录 401；未设置头像 404
+    expect((await call(env, 'GET', `/api/v1/auth/avatar/${staffId}`)).status).toBe(401);
+    expect((await call(env, 'GET', '/api/v1/auth/avatar/nobody', token)).status).toBe(404);
+  });
 });
 
 describe('两步验证（TOTP）', () => {

@@ -9,7 +9,7 @@
  * keepalive；服务端 SyncHub 忽略消息、不广播。首连不再重复 fire（页面 onShow 已加载过），
  * 重连才补拉且加 10s 节流，避免网络抖动反复整页重拉。
  */
-import { getToken, getApiBase } from './api';
+import { getToken, getApiBase, getUid } from './api';
 
 type WsHandler = () => void;
 const handlers: Record<string, Set<WsHandler>> = {};
@@ -127,7 +127,11 @@ function connect() {
             return;
           }
           // 主题配置变更广播：直接应用 payload（preset/skin/bg/mode，不再 GET 回读）
+          // 主题按账号隔离：payload 带 user_id 时只应用当前账号自己的广播
           if (type === 'theme_config') {
+            const target = String((d as Record<string, unknown>).user_id || '');
+            const myUid = getUid();
+            if (target && myUid && target !== myUid) return;
             void import('./theme').then((t) => {
               const p = d as Record<string, unknown>;
               t.applyThemePayload({

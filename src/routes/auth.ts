@@ -24,7 +24,7 @@ authRouter.post('/bootstrap', async (c) => {
   const body = await c.req.json().catch(() => null) as { username?: string; password?: string } | null;
   const username = body?.username?.trim();
   const password = body?.password;
-  if (!username || !password) return c.json({ error: '请输入登录名和密码' }, 400);
+  if (!username || !password) return c.json({ error: '请输入邮箱 / 账号和密码' }, 400);
   if (password.length < 6) return c.json({ error: '密码至少 6 位' }, 400);
 
   const id = randomId();
@@ -79,7 +79,7 @@ authRouter.post('/login', async (c) => {
   const body = await c.req.json().catch(() => null) as { username?: string; password?: string; code?: string } | null;
   const username = body?.username?.trim() ?? '';
   const password = body?.password ?? '';
-  if (!username || !password) return c.json({ error: '请输入登录名和密码' }, 400);
+  if (!username || !password) return c.json({ error: '请输入邮箱 / 账号和密码' }, 400);
 
   // 登录防爆破：username:IP 维度，15 分钟窗口内失败 ≥5 次 → 429 锁定（公网自托管安全加固）
   const ip = c.req.header('CF-Connecting-IP') ?? c.req.header('x-forwarded-for') ?? 'unknown';
@@ -286,6 +286,26 @@ authRouter.get('/avatar', async (c) => {
   const payload = await verifyToken(c.env.JWT_SECRET, token);
   if (!payload) return c.json({ error: '登录已过期，请重新登录' }, 401);
   const row = await c.env.DB.prepare('SELECT avatar FROM users WHERE id = ?').bind(payload.sub).first<{ avatar: string | null }>();
+  if (!row?.avatar) return c.json({ error: '未设置头像' }, 404);
+  const obj = await createStorage(c.env).get(row.avatar);
+  if (!obj) return c.json({ error: '头像不存在' }, 404);
+  const headers = new Headers();
+  headers.set('content-type', obj.contentType ?? 'image/jpeg');
+  headers.set('Cache-Control', 'no-store');
+  return new Response(obj.body, { headers });
+});
+
+// GET /auth/avatar/:id — 读取指定成员头像（成员管理列表显示他人头像；支持 query token——小程序/Web <image>）
+// 任一登录用户可读（头像非敏感；成员列表本身仍仅老板可取）
+authRouter.get('/avatar/:id', async (c) => {
+  const qToken = c.req.query('token');
+  const hToken = c.req.header('Authorization')?.replace(/^Bearer\s+/i, '');
+  const token = qToken || hToken;
+  if (!token) return c.json({ error: '未登录' }, 401);
+  const payload = await verifyToken(c.env.JWT_SECRET, token);
+  if (!payload) return c.json({ error: '登录已过期，请重新登录' }, 401);
+  const row = await c.env.DB.prepare('SELECT avatar FROM users WHERE id = ?')
+    .bind(c.req.param('id')).first<{ avatar: string | null }>();
   if (!row?.avatar) return c.json({ error: '未设置头像' }, 404);
   const obj = await createStorage(c.env).get(row.avatar);
   if (!obj) return c.json({ error: '头像不存在' }, 404);

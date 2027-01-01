@@ -262,6 +262,7 @@ class ThemeConfig extends ChangeNotifier {
   static const _kPreset = 'theme_preset_id';
   static const _kBg = 'theme_bg_enabled';
   static const _kSkin = 'theme_skin_id';
+  static const _kOwner = 'theme_owner';
 
   String _presetId = 'default';
   bool _bgEnabled = true;
@@ -271,6 +272,28 @@ class ThemeConfig extends ChangeNotifier {
   ThemePreset get preset => themePresetById(_presetId);
   bool get bgEnabled => _bgEnabled;
   String get skinId => _skinId;
+
+  /// 登录账号切换后切入该账号自己的主题：本地主题存储是设备级的，若 owner 不是当前账号
+  /// （设备上次登录的是老板/别人），先重置为默认再拉取当前账号的服务端主题（没有则保持默认）。
+  /// 同一账号重登/重启则保留本地主题并拉一次服务器增量。
+  Future<void> ensureOwner(String uid) async {
+    if (uid.isEmpty) return;
+    final p = await SharedPreferences.getInstance();
+    if (p.getString(_kOwner) == uid) return; // 同一账号：保留本地主题（进入我的页/同步时会拉服务器增量）
+    _presetId = 'default';
+    _bgEnabled = true;
+    _skinId = '';
+    _dirtyCache = false;
+    themeNotifier.value = ThemeMode.system;
+    await p.setString(_kPreset, _presetId);
+    await p.setBool(_kBg, _bgEnabled);
+    await p.setString(_kSkin, _skinId);
+    await p.setString('theme_mode', 'system');
+    await p.setBool(_kDirty, false);
+    await p.setString(_kOwner, uid);
+    notifyListeners();
+    await pullTheme();
+  }
 
   Future<void> init() async {
     final p = await SharedPreferences.getInstance();

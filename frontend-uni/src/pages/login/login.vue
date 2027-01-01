@@ -5,7 +5,7 @@
 
     <view class="form">
       <input class="ipt" v-model="baseUrl" placeholder="服务器地址（留空=当前网页；App/小程序填 https://xxx.workers.dev）" />
-      <input class="ipt" v-model="username" placeholder="登录名" />
+      <input class="ipt" v-model="username" placeholder="邮箱 / 账号" />
       <input class="ipt" v-model="password" type="password" placeholder="密码" />
       <input v-if="needTotp" class="ipt" v-model="code" type="number" placeholder="两步验证码（验证器 6 位数字）" />
       <button class="btn" :disabled="loading" @click="submit">{{ loading ? '登录中…' : (initialized ? '登录' : '创建账号并登录') }}</button>
@@ -15,11 +15,11 @@
 </template>
 
 <script setup lang="ts">
-import { useThemeVars } from '../../theme';
+import { useThemeVars, ensureThemeOwner } from '../../theme';
 const { tv, patternSrc } = useThemeVars();
 import { ref } from 'vue';
 import { onLoad } from '@dcloudio/uni-app';
-import { request, getApiBase, setApiBase, setToken, setRefreshToken, setRole, getToken } from '../../api';
+import { request, getApiBase, setApiBase, setToken, setRefreshToken, setRole, getToken, setUid } from '../../api';
 import { APP_VERSION } from '../../version';
 
 const baseUrl = ref(getApiBase());
@@ -46,7 +46,7 @@ onLoad(async () => {
 
 async function submit() {
   if (!username.value.trim() || !password.value) {
-    uni.showToast({ title: '请输入登录名和密码', icon: 'none' });
+    uni.showToast({ title: '请输入邮箱 / 账号和密码', icon: 'none' });
     return;
   }
   if (needTotp.value && !code.value.trim()) {
@@ -59,7 +59,7 @@ async function submit() {
     const body: Record<string, unknown> = { username: username.value.trim(), password: password.value };
     if (needTotp.value) body.code = code.value.trim();
     if (initialized.value) {
-      const d = await request<{ token: string; need_totp?: boolean; user?: { role?: string } }>('/auth/login', 'POST', body);
+      const d = await request<{ token: string; need_totp?: boolean; user?: { id?: string; role?: string } }>('/auth/login', 'POST', body);
       // 两步验证：密码正确但缺少/错误验证码 → need_totp 让用户补输入（参照 App 端流程）
       if ((d as { need_totp?: boolean }).need_totp) {
         needTotp.value = true;
@@ -71,12 +71,16 @@ async function submit() {
       const rt = (d as { refresh_token?: string }).refresh_token;
       if (rt) setRefreshToken(rt);
       setRole((d.user?.role as string) || '');
+      setUid(String(d.user?.id || ''));
+      ensureThemeOwner(String(d.user?.id || '')); // 主题按账号隔离：换号不沿用上一账号（老板）的主题
       uni.setStorageSync('taozhu_username', username.value.trim());
     } else {
-      const d = await request<{ token: string; refresh_token?: string; user?: { role?: string } }>('/auth/bootstrap', 'POST', body);
+      const d = await request<{ token: string; refresh_token?: string; user?: { id?: string; role?: string } }>('/auth/bootstrap', 'POST', body);
       setToken(d.token);
       if (d.refresh_token) setRefreshToken(d.refresh_token);
       setRole((d.user?.role as string) || '');
+      setUid(String(d.user?.id || ''));
+      ensureThemeOwner(String(d.user?.id || ''));
       uni.setStorageSync('taozhu_username', username.value.trim());
     }
     // 对齐 App 底部导航：登录后进「交易」tab（App 首项即交易页）

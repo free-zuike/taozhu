@@ -9,6 +9,7 @@ let roundAmount: typeof moneyModule.roundAmount;
 let fmtAmount: typeof moneyModule.fmtAmount;
 let fmtPrice: typeof moneyModule.fmtPrice;
 let fmtByUnit: typeof moneyModule.fmtByUnit;
+let displayUnitOf: typeof moneyModule.displayUnitOf;
 let applyRounding: typeof moneyModule.applyRounding;
 
 beforeAll(async () => {
@@ -17,7 +18,7 @@ beforeAll(async () => {
     getStorageSync: () => '',
     setStorageSync: () => undefined,
   };
-  ({ roundMoney, roundAmount, fmtAmount, fmtPrice, fmtByUnit, applyRounding } = await import('../money'));
+  ({ roundMoney, roundAmount, fmtAmount, fmtPrice, fmtByUnit, displayUnitOf, applyRounding } = await import('../money'));
 });
 
 describe('roundMoney 进位临界舍入（负数对称）', () => {
@@ -83,5 +84,24 @@ describe('fmtByUnit 欠款按店铺精度显示', () => {
   it('分=按口径 2 位（无千分位——uni 交易金额口径）', () => {
     expect(fmtByUnit(1234.5, 'fen')).toBe('1234.50');
     expect(fmtByUnit(1234.5)).toBe('1234.50'); // 空档位=分
+  });
+});
+
+describe('displayUnitOf 店铺显示精度（未回款等）', () => {
+  it('不舍零店跟随全局舍入位数（不能拿抹零档位 round_unit 当显示精度）', () => {
+    applyRounding(0.5, 2);
+    expect(displayUnitOf('none', 'yuan')).toBe('fen');
+    expect(displayUnitOf('', 'yuan')).toBe('fen');
+    applyRounding(0.5, 1);
+    expect(displayUnitOf('none', 'yuan')).toBe('jiao');
+    applyRounding(0.5, 0);
+    expect(displayUnitOf('none', 'yuan')).toBe('yuan');
+    applyRounding(0.5, 2); // 还原默认
+  });
+  it('抹零店按店铺 round_unit；缺省 fen', () => {
+    expect(displayUnitOf('day', 'yuan')).toBe('yuan');
+    expect(displayUnitOf('txn', 'jiao')).toBe('jiao');
+    expect(displayUnitOf('total', 'fen')).toBe('fen');
+    expect(displayUnitOf('day', '')).toBe('fen');
   });
 });

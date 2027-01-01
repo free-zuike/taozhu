@@ -17,6 +17,14 @@ class _UsersPageState extends State<UsersPage> {
   TaozhuColors get _c => Theme.of(context).extension<TaozhuColors>()!;
   List<Map<String, dynamic>> _users = [];
   bool _loading = true;
+  String _base = '';
+  String _token = '';
+
+  String _avatarUrlOf(Map<String, dynamic> u) {
+    final id = '${u['id'] ?? ''}';
+    final ver = u['avatar_version'] ?? 0;
+    return '$_base/api/v1/auth/avatar/$id?token=${Uri.encodeQueryComponent(_token)}&v=$ver';
+  }
 
   @override
   void initState() {
@@ -27,9 +35,13 @@ class _UsersPageState extends State<UsersPage> {
   Future<void> _load() async {
     try {
       final d = await Api.instance.get('/users');
+      final base = await Api.instance.getBase();
+      final token = await Api.instance.getTokenValue() ?? '';
       if (!mounted) return;
       setState(() {
         _users = ((d['users'] as List?) ?? []).cast<Map<String, dynamic>>();
+        _base = base;
+        _token = token;
         _loading = false;
       });
     } catch (e) {
@@ -50,7 +62,14 @@ class _UsersPageState extends State<UsersPage> {
           builder: (ctx, setDlg) => Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: usernameCtrl, decoration: const InputDecoration(labelText: '登录名 *')),
+              TextField(
+                controller: usernameCtrl,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                  labelText: '邮箱（登录账号）*',
+                  hintText: 'name@example.com',
+                ),
+              ),
               const SizedBox(height: 8),
               TextField(
                 controller: pwdCtrl,
@@ -81,7 +100,13 @@ class _UsersPageState extends State<UsersPage> {
     final username = usernameCtrl.text.trim();
     final password = pwdCtrl.text.trim();
     if (username.isEmpty) {
-      toast(context, '请填写登录名');
+      toast(context, '请填写邮箱（登录账号）');
+      return;
+    }
+    // 新增账号登录名用邮箱（与登录页「邮箱 / 账号」一致）；编辑已有非邮箱老账号允许保留原值
+    final emailRe = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$');
+    if ((u == null || username != '${u['username'] ?? ''}') && !emailRe.hasMatch(username)) {
+      toast(context, '请填写正确的邮箱地址（如 name@example.com）');
       return;
     }
     if (password.isNotEmpty && password.length < 6) {
@@ -143,27 +168,75 @@ class _UsersPageState extends State<UsersPage> {
         : RefreshIndicator(
             onRefresh: _load,
             child: ListView(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
               children: [
                 for (final u in _users)
-                  Card(
-                    child: ListTile(
-                      leading: UserAvatar(
-                        size: 36,
-                        name: '${u['display_name'] ?? u['username']}',
-                        hasAvatar: false,
-                      ),
-                      title: Text('${u['display_name'] ?? u['username']}'),
-                      subtitle: Text('${'${u['role']}' == 'admin' ? '老板' : '店员'} · 登录 ${u['username']}'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: c.card,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: c.divider),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
+                      child: Row(
                         children: [
+                          UserAvatar(
+                            size: 44,
+                            name: '${u['display_name'] ?? u['username'] ?? ''}',
+                            hasAvatar: (u['has_avatar'] == true || u['avatar'] != null) && _base.isNotEmpty,
+                            url: _avatarUrlOf(u),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text('${u['display_name'] ?? u['username'] ?? ''}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.w600,
+                                              color: c.textMain)),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        color: (u['role'] == 'admin' ? c.primary : c.textSub).withOpacity(0.12),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text('${u['role'] == 'admin' ? '老板' : '店员'}',
+                                          style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                              color: u['role'] == 'admin' ? c.primary : c.textSub)),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 3),
+                                Text('${u['username'] ?? ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 12, color: c.textSub)),
+                              ],
+                            ),
+                          ),
                           IconButton(
-                            icon: Icon(Icons.edit_outlined, size: 20, color: c.primary),
+                            tooltip: '编辑',
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(Icons.edit_outlined, size: 19, color: c.primary),
                             onPressed: () => _addOrEdit(u),
                           ),
                           IconButton(
-                            icon: Icon(Icons.delete_outline, size: 20, color: c.danger),
+                            tooltip: '删除',
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(Icons.delete_outline, size: 19, color: c.danger),
                             onPressed: () => _delete(u),
                           ),
                         ],
@@ -179,21 +252,25 @@ class _UsersPageState extends State<UsersPage> {
             ),
           );
     if (widget.embed) {
-      // 「成员」页 Tab 嵌入：顶部提示 + 新增按钮（原 AppBar 操作挪到这里）
+      // 「成员」页 Tab 嵌入：标题（含人数）+ 新增按钮
       return Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 8, 0),
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 4),
             child: Row(
               children: [
                 Expanded(
-                  child: Text('成员管理（仅老板可操作）',
-                      style: TextStyle(fontSize: 13, color: c.textSub)),
+                  child: Text(_loading ? '成员管理' : '成员管理（${_users.length} 人）',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.textMain)),
                 ),
-                IconButton(
-                  tooltip: '新增成员',
-                  icon: Icon(Icons.add, color: c.primary),
+                FilledButton.tonalIcon(
                   onPressed: () => _addOrEdit(),
+                  icon: const Icon(Icons.person_add_alt_1, size: 17),
+                  label: const Text('新增成员'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
                 ),
               ],
             ),

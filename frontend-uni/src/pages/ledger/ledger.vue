@@ -187,7 +187,7 @@ import { ref, computed, nextTick } from 'vue';
 ;
 import { request, getToken, getRole } from '../../api';
 import { attachIconSrc } from '../../attach-icon';
-import { fmtAmount, roundAmount, fmtPrice, fmtByUnit } from '../../utils/money';
+import { fmtAmount, roundAmount, fmtPrice, fmtByUnit, displayUnitOf } from '../../utils/money';
 import { localTodayISO } from '../../utils/biz-date';
 
 const tab = ref<'sales' | 'payments'>('sales');
@@ -292,14 +292,15 @@ function onPickMonth(e: { detail: { value: string } }) {
     }
   }
 }
-const clients = ref<Array<{ id: string; name: string; round_unit?: string }>>([]);
+const clients = ref<Array<{ id: string; name: string; round_stage?: string; round_unit?: string }>>([]);
 const clientNames = ref<string[]>([]);
 const filterClientId = ref('');
 const filterClientName = ref('');
-/// 未回款显示精度：当前选中店铺抹零精度（yuan/jiao/fen）；全部店铺=fen
+/// 未回款显示精度：不舍零店跟随全局舍入位数（默认到分，不能拿抹零档位 round_unit 当显示精度）；
+/// 抹零店按 round_unit；全部店铺=fen（对齐 App displayUnitOf）
 const selUnit = computed(() => {
   const c = clients.value.find((x) => x.id === filterClientId.value);
-  return c?.round_unit || 'fen';
+  return c ? displayUnitOf(c.round_stage, c.round_unit) : 'fen';
 });
 // 月度结余（三列，对齐 App：售出/未回款/结余=毛利；App 已去「收入」列，小程序同步）
 const mSold = ref(0);

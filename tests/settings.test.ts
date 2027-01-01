@@ -206,6 +206,50 @@ describe('金额舍入配置（/settings/rounding）', () => {
   });
 });
 
+describe('主题配置（/settings/theme_config 按用户隔离）', () => {
+  let env: Parameters<typeof call>[0];
+  let token: string;
+  beforeEach(async () => { env = (await setup()).env; token = await boot(env); });
+
+  it('店员可读写自己的主题且不影响老板；店员不继承老板主题', async () => {
+    await call(env, 'PUT', '/api/v1/settings/theme_config', token, {
+      preset_id: 'zhuhong', skin_id: 'coin', bg_enabled: true, theme_mode: 'dark',
+    });
+    const st = await staffToken(env, token);
+    // 店员未配置：返回空（不套用老板主题）
+    const before = (await (await call(env, 'GET', '/api/v1/settings/theme_config', st)).json()) as Record<string, unknown>;
+    expect(before).toMatchObject({ preset_id: '', skin_id: '', theme_mode: '' });
+    // 店员保存自己的（不再 403）
+    expect((await call(env, 'PUT', '/api/v1/settings/theme_config', st, {
+      preset_id: 'green', skin_id: 'bamboo', bg_enabled: false, theme_mode: 'light',
+    })).status).toBe(200);
+    const own = (await (await call(env, 'GET', '/api/v1/settings/theme_config', st)).json()) as Record<string, unknown>;
+    expect(own).toMatchObject({ preset_id: 'green', skin_id: 'bamboo', bg_enabled: false, theme_mode: 'light' });
+    // 老板主题不受影响
+    const boss = (await (await call(env, 'GET', '/api/v1/settings/theme_config', token)).json()) as Record<string, unknown>;
+    expect(boss).toMatchObject({ preset_id: 'zhuhong', skin_id: 'coin', bg_enabled: true, theme_mode: 'dark' });
+  });
+
+  it('部分字段 PUT 合并保留其余项（旧端只传 theme_mode 不清空预设/图案）', async () => {
+    await call(env, 'PUT', '/api/v1/settings/theme_config', token, {
+      preset_id: 'gold', skin_id: 'ledger', bg_enabled: true, theme_mode: 'light',
+    });
+    await call(env, 'PUT', '/api/v1/settings/theme_config', token, { theme_mode: 'dark' });
+    const d = (await (await call(env, 'GET', '/api/v1/settings/theme_config', token)).json()) as Record<string, unknown>;
+    expect(d).toMatchObject({ preset_id: 'gold', skin_id: 'ledger', theme_mode: 'dark' });
+  });
+
+  it('老数据全局 theme_config 仅老板继承', async () => {
+    await env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
+      .bind('theme_config', JSON.stringify({ preset_id: 'navy', skin_id: 'ripple', bg_enabled: '1', theme_mode: 'dark' })).run();
+    const boss = (await (await call(env, 'GET', '/api/v1/settings/theme_config', token)).json()) as Record<string, unknown>;
+    expect(boss).toMatchObject({ preset_id: 'navy', skin_id: 'ripple', theme_mode: 'dark' });
+    const st = await staffToken(env, token);
+    const staff = (await (await call(env, 'GET', '/api/v1/settings/theme_config', st)).json()) as Record<string, unknown>;
+    expect(staff).toMatchObject({ preset_id: '', skin_id: '', theme_mode: '' });
+  });
+});
+
 describe('对账单模板跨端同步（/api/v1/stmt-templates）', () => {
   let env: Parameters<typeof call>[0];
   let token: string;

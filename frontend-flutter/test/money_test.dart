@@ -84,4 +84,18 @@ void main() {
       expect(fmtByUnit(1234.5, 'fen'), '1,234.50');
     });
   });
+
+  group('displayUnitOf 店铺显示精度（未回款等）', () {
+    test('不舍零店跟随全局舍入位数（默认 2 位=分），不直接用 round_unit', () {
+      // 未加载舍入口径时默认 digits=2；none+yuan 不能显示成整数
+      expect(displayUnitOf('none', 'yuan'), 'fen');
+      expect(displayUnitOf('', 'yuan'), 'fen');
+    });
+    test('抹零店按店铺 round_unit；缺省 fen', () {
+      expect(displayUnitOf('day', 'yuan'), 'yuan');
+      expect(displayUnitOf('txn', 'jiao'), 'jiao');
+      expect(displayUnitOf('total', 'fen'), 'fen');
+      expect(displayUnitOf('day', ''), 'fen');
+    });
+  });
 }

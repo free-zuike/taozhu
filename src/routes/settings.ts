@@ -15,6 +15,60 @@ settingsRouter.get('/rounding', authMiddleware(), async (c) => {
   return c.json({ carry: cfg.carry, digits: cfg.digits });
 });
 
+// ── 主题配置：按用户隔离（每个账号自己的配色/图案/背景/明暗，本人各端间同步） ──
+// 此前是全局一份且仅老板可读写：店员在「我的 → 主题设置」保存被 403 静默吞掉，
+// 且换号后仍沿用老板主题。现在所有登录用户可读写自己的配置。
+const KEY_THEME = 'theme_config';
+const themeKeyOf = (uid: string) => `theme_config:${uid}`;
+
+async function readThemeRaw(db: D1Database, me: AuthUser): Promise<string | null> {
+  const own = await getSetting(db, themeKeyOf(me.id));
+  if (own) return own;
+  // 老数据只有全局一份（历史上由老板设置）：仅老板本人继承；店员不套用老板主题
+  if (me.role === 'admin') return getSetting(db, KEY_THEME);
+  return null;
+}
+
+settingsRouter.get('/theme_config', authMiddleware(), async (c) => {
+  const me = c.get('user');
+  const raw = await readThemeRaw(c.env.DB, me);
+  let cfg: Record<string, string> = {};
+  if (raw) { try { cfg = JSON.parse(raw) as Record<string, string>; } catch (_) {} }
+  return c.json({
+    preset_id: cfg.preset_id ?? '',
+    skin_id: cfg.skin_id ?? '',
+    bg_enabled: cfg.bg_enabled === '1' || cfg.bg_enabled === 'true',
+    theme_mode: cfg.theme_mode ?? '',
+  });
+});
+
+settingsRouter.put('/theme_config', authMiddleware(), async (c) => {
+  const me = c.get('user');
+  const body = (await c.req.json().catch(() => null)) as
+    { preset_id?: string; skin_id?: string; bg_enabled?: boolean; theme_mode?: string } | null;
+  if (!body) return c.json({ error: '参数错误' }, 400);
+  // 合并写入：部分端只改单项（如只改明暗只传 theme_mode），不能把其余项清空
+  const raw = await readThemeRaw(c.env.DB, me);
+  let cur: Record<string, string> = {};
+  if (raw) { try { cur = JSON.parse(raw) as Record<string, string>; } catch (_) {} }
+  const next = {
+    preset_id: body.preset_id ?? cur.preset_id ?? '',
+    skin_id: body.skin_id ?? cur.skin_id ?? '',
+    bg_enabled: body.bg_enabled !== undefined ? (body.bg_enabled ? '1' : '0') : (cur.bg_enabled ?? '0'),
+    theme_mode: body.theme_mode ?? cur.theme_mode ?? '',
+  };
+  await upsertSetting(c.env.DB, themeKeyOf(me.id), JSON.stringify(next));
+  // 广播 theme_config：带 user_id，只有该账号自己的在线端应用（其他账号端忽略）
+  await notifyClients('theme_config', {
+    preset_id: next.preset_id,
+    skin_id: next.skin_id,
+    bg_enabled: next.bg_enabled === '1' || next.bg_enabled === 'true',
+    theme_mode: next.theme_mode,
+    user_id: me.id,
+  });
+  return c.json({ ok: true });
+});
+
 settingsRouter.use('*', authMiddleware(), adminOnly());
 
 const KEY_PROVIDERS = 'ai_providers';
@@ -181,40 +235,6 @@ settingsRouter.put('/ai', async (c) => {
   // 广播 ai_config：其他端（App/Web）收到后重新拉取 AI 配置（不触发业务数据同步）
   await notifyClients('ai_config');
   return c.json(sanitizeAiConfig(cfg));
-});
-
-// ── 主题配置跨端同步：预设/图案/背景开关/明暗模式（App/Web 改 → 其他端 WS 收到后应用） ──
-const KEY_THEME = 'theme_config';
-
-settingsRouter.get('/theme_config', async (c) => {
-  const raw = await getSetting(c.env.DB, KEY_THEME);
-  let cfg: Record<string, string> = {};
-  if (raw) { try { cfg = JSON.parse(raw) as Record<string, string>; } catch (_) {} }
-  return c.json({
-    preset_id: cfg.preset_id ?? '',
-    skin_id: cfg.skin_id ?? '',
-    bg_enabled: cfg.bg_enabled === '1' || cfg.bg_enabled === 'true',
-    theme_mode: cfg.theme_mode ?? '',
-  });
-});
-
-settingsRouter.put('/theme_config', async (c) => {
-  const body = (await c.req.json().catch(() => null)) as { preset_id?: string; skin_id?: string; bg_enabled?: boolean; theme_mode?: string } | null;
-  if (!body) return c.json({ error: '参数错误' }, 400);
-  await upsertSetting(c.env.DB, KEY_THEME, JSON.stringify({
-    preset_id: body.preset_id ?? '',
-    skin_id: body.skin_id ?? '',
-    bg_enabled: body.bg_enabled ? '1' : '0',
-    theme_mode: body.theme_mode ?? '',
-  }));
-  // 广播 theme_config：其他端收到后直接应用 payload（ws 也是推送，不再 GET 回读）
-  await notifyClients('theme_config', {
-    preset_id: body.preset_id ?? '',
-    skin_id: body.skin_id ?? '',
-    bg_enabled: !!body.bg_enabled,
-    theme_mode: body.theme_mode ?? '',
-  });
-  return c.json({ ok: true });
 });
 
 // ── 金额舍入配置（仅老板）：进位临界 carry（0.5=四舍五入、0.6=5舍6入，0~1 可自定义）+ 精度 digits（0/1/2=元/角/分） ──

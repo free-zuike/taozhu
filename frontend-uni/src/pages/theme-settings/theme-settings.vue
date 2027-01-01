@@ -101,7 +101,12 @@ function applyLocal() {
 async function pushTheme() {
   if (!getToken()) return;
   try {
-    await request('/settings/theme_config', 'PUT', { preset_id: cur.value, skin_id: curSkin.value, bg_enabled: true });
+    await request('/settings/theme_config', 'PUT', {
+      preset_id: cur.value,
+      skin_id: curSkin.value,
+      bg_enabled: true,
+      theme_mode: mode.value === 'follow' ? 'system' : mode.value,
+    });
   } catch (_) {}
 }
 /** tabBar 深色适配：跟随当前明暗模式动态设置底部栏配色（微信原生 tabBar 不随 CSS 变量） */

@@ -97,6 +97,13 @@ class _LoginPageState extends State<LoginPage> {
           await Api.instance.setUsername('${mu['display_name'] ?? mu['username'] ?? ''}');
           await Api.instance.setAccount('${mu['username'] ?? ''}');
           await Api.instance.setAvatar(mu['avatar'] != null);
+          final uid = '${mu['id'] ?? ''}';
+          await Api.instance.setUid(uid);
+          // 主题按账号隔离：换号登录时重置本地主题并拉当前账号自己的主题
+          //（本地主题存储是设备级的，此前店员登录会沿用老板的主题）
+          try {
+            await ThemeConfig.instance.ensureOwner(uid);
+          } catch (_) {}
         }
       } catch (_) {}
       Api.resetAuthExpired(); // 登录成功后复位失效标志——下次登录态失效可再次自动跳转

@@ -143,8 +143,8 @@ class RealtimeSync {
         // 对账单模板云端变更（其他端设计器保存/重置）：通知对账单/模板设置页重新拉取
         SyncService.stmtTemplatesChanged.notifyListeners();
       } else if (type == 'theme_config') {
-        // 主题配置变更（其他端改了预设/图案/背景/明暗）：应用 payload（ws 也是推送，不 GET 回读兜底）
-        ThemeConfig.instance.applyPayload(d);
+        // 主题配置变更：仅应用当前账号自己的广播（服务端 payload 带 user_id，其他账号的主题不套用）
+        unawaited(_applyThemeBroadcast(d));
       } else if (type == 'rounding') {
         // 金额舍入配置变更（老板在其他端改了进位/精度）：应用 payload（ws 也是推送，不 GET 回读兜底）
         final carry = (d['carry'] as num?)?.toDouble();
@@ -175,6 +175,16 @@ class RealtimeSync {
       return;
     }
     SyncService.syncMyProfile();
+  }
+
+  /// 主题广播：服务端带 user_id 时只应用本人账号的（老板改主题不影响店员端）
+  Future<void> _applyThemeBroadcast(Map<dynamic, dynamic> d) async {
+    final target = '${d['user_id'] ?? ''}';
+    if (target.isNotEmpty) {
+      final uid = await Api.instance.getUid();
+      if (uid.isNotEmpty && target != uid) return;
+    }
+    await ThemeConfig.instance.applyPayload(d);
   }
 
   /// 防抖：1 秒内多次通知合并为一次同步

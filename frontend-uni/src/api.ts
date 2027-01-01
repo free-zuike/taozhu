@@ -7,6 +7,7 @@ import { APP_VERSION } from './version';
 const TOKEN_KEY = 'taozhu_token';
 const BASE_KEY = 'taozhu_api_base';
 const ROLE_KEY = 'taozhu_role';
+const UID_KEY = 'taozhu_uid';
 const REFRESH_KEY = 'taozhu_refresh_token';
 
 export function getToken(): string | null {
@@ -28,9 +29,18 @@ export function clearToken() {
 export function clearAccountData() {
   clearToken();
   uni.removeStorageSync('taozhu_username');
+  uni.removeStorageSync(UID_KEY);
   uni.removeStorageSync('taozhu_cur_client');
   uni.removeStorageSync('taozhu_logs');
   uni.removeStorageSync('taozhu_rounding'); // 金额舍入为全局配置，但换账号后按新账号服务器配置回读更干净
+}
+
+/** 当前账号 id（登录响应的 user.id；主题按账号隔离、WS 按账号过滤用） */
+export function getUid(): string {
+  return (uni.getStorageSync(UID_KEY) as string) || '';
+}
+export function setUid(id: string) {
+  uni.setStorageSync(UID_KEY, id);
 }
 
 /** 双 token：refresh_token（access 过期后静默刷新用；旧版单 token 会话无此值） */

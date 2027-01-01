@@ -53,6 +53,7 @@ class Api {
   static const _roleKey = 'taozhu_role';
   static const _usernameKey = 'taozhu_username';
   static const _accountKey = 'taozhu_account';
+  static const _uidKey = 'taozhu_uid';
   static const _avatarKey = 'taozhu_avatar';
   static const _cachePrefix = 'taozhu_cache_';
   // 无内置默认地址：个人部署模式，登录页必须显式填写自己的服务器地址
@@ -106,6 +107,7 @@ class Api {
     p.remove(_roleKey);
     p.remove(_usernameKey);
     p.remove(_accountKey);
+    p.remove(_uidKey);
     p.remove(_avatarKey);
     p.remove(_refreshTokenKey);
     p.remove(_pendingKey);
@@ -247,6 +249,14 @@ class Api {
 
   Future<String> getAccount() async =>
       (await SharedPreferences.getInstance()).getString(_accountKey) ?? '';
+
+  /// 当前账号 id（/auth/me 的 user.id；主题按用户隔离、WS 按用户过滤用）
+  Future<void> setUid(String id) async {
+    (await SharedPreferences.getInstance()).setString(_uidKey, id);
+  }
+
+  Future<String> getUid() async =>
+      (await SharedPreferences.getInstance()).getString(_uidKey) ?? '';
 
   /// 是否已设置头像（/auth/me 刷新）
   Future<void> setAvatar(bool has) async {

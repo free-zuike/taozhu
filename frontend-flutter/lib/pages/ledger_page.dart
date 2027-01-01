@@ -186,7 +186,9 @@ class _LedgerPageState extends State<LedgerPage> {
           // 单店视图：按该店自身抹零配置
           final me = await LocalDb.getOne('clients', selId);
           final cfg = normalizeRoundConfig(me?['round_stage'], me?['round_unit'], me?['round_carry']);
-          _mUnit = cfg.unit; // 未回款显示精度跟随该店抹零精度（元/角/分）
+          // 未回款显示精度：不舍零店跟随全局舍入位数（默认到分，round_unit 只是抹零档位）；
+          // 抹零店才按 round_unit（元/角/分）——此前直接用 cfg.unit，默认 none+yuan 的店显示成整数
+          _mUnit = displayUnitOf(cfg.stage, cfg.unit);
           debt = salesSideRoundedLocal(debtRows, cfg.stage, cfg.unit, cfg.carry) - paidDebt;
         } else {
           // 全部店铺视图：各店按自身配置分别算出货侧再累加（None 店=逐笔舍入，行为不变）

@@ -76,6 +76,18 @@ export function fmtPrice(v: number): string {
   return t;
 }
 
+/** 店铺金额显示精度（欠款/未回款/对账单等，对齐 App displayUnitOf）：
+ *  - 不舍零（stage 空/none）→ 跟随全局舍入位数（0=元/1=角/2=分）；
+ *    round_unit 只是"抹零档位"，不能拿它把不舍零的金额显示成整数。
+ *  - 抹零（txn/day/total）→ 按店铺 round_unit；缺省/未选店铺 → fen。 */
+export function displayUnitOf(stage?: string, unit?: string): string {
+  if (!stage || stage === 'none') {
+    const d = roundingCfg().digits;
+    return d <= 0 ? 'yuan' : d === 1 ? 'jiao' : 'fen';
+  }
+  return unit === 'yuan' || unit === 'jiao' ? unit : 'fen';
+}
+
 /** 欠款/未回款/应收显示：按对应店铺抹零精度（yuan=整数元、jiao=1 位角、fen/空=2 位分）。
  *  与交易金额（fmtAmount 按金额舍入到分）区分——欠款按店铺 round_stage/round_unit 计算并显示，
  *  用户"店铺按天抹零精度元，欠款应显示整元而非到分"。 */

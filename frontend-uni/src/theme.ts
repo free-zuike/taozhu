@@ -9,6 +9,7 @@ import { onShow } from '@dcloudio/uni-app';
 const PRIMARY_KEY = 'taozhu_theme_primary';
 const MODE_KEY = 'taozhu_theme_mode';
 const SKIN_KEY = 'taozhu_theme_skin';
+const OWNER_KEY = 'taozhu_theme_owner';
 export const defaultPrimary = '#409EFF';
 
 /** 明暗模式：follow=跟随系统 / light=浅色 / dark=深色（对齐 App 的主题明暗设置） */
@@ -33,11 +34,19 @@ export function getThemeMode(): ThemeMode {
 }
 
 export function setThemeMode(m: ThemeMode) {
-  uni.setStorageSync(MODE_KEY, m);
-  // 跨端同步明暗：上传服务器（其他端 WS 收到后应用；失败静默本地仍生效）
-  // eslint-disable-next-line @typescript-eslint/no-floating-promises
-  import('./api').then(({ request }) =>
-    request('/settings/theme_config', 'PUT', { theme_mode: m }).catch(() => {}));
+  // 只写本地：由主题设置页 pushTheme 一次性 PUT 完整四项（只传 theme_mode 会把其余项清空）
+  setThemeModeLocal(m);
+}
+
+/** 主题按账号隔离：换号登录时本地主题存储（设备级）属于上一账号 → 重置为默认并记下新 owner；
+ *  随后各页面 onShow 的 syncTheme 会拉取该账号自己的服务端主题（没有则保持默认）。 */
+export function ensureThemeOwner(uid: string) {
+  if (!uid) return;
+  if ((uni.getStorageSync(OWNER_KEY) as string) === uid) return;
+  uni.removeStorageSync(PRIMARY_KEY);
+  uni.removeStorageSync(MODE_KEY);
+  uni.removeStorageSync(SKIN_KEY);
+  uni.setStorageSync(OWNER_KEY, uid);
 }
 
 /** 背景图案 id（''=渐变 / 'none'=纯色 / coin|bamboo|ledger|flow|ripple，对齐 App/Web） */
@@ -53,7 +62,8 @@ export function setThemeSkin(id: string) {
 export function applyThemePayload(p: { preset?: string; skin?: string; bg?: boolean; mode?: string }) {
   if (p.preset) setThemePrimary(p.preset.startsWith('#') ? p.preset : presetHexOf(p.preset));
   if (p.skin !== undefined) setThemeSkin(p.skin);
-  if (p.mode === 'light' || p.mode === 'dark' || p.mode === 'follow') setThemeModeLocal(p.mode);
+  const mode = p.mode === 'system' ? 'follow' : p.mode;
+  if (mode === 'light' || mode === 'dark' || mode === 'follow') setThemeModeLocal(mode);
 }
 
 /** 预设 id → 主色 hex（对齐 App kThemePresets 默认蓝/陶朱红/富贵金/墨绿/藏青） */
@@ -367,21 +377,51 @@ export function useThemeVars() {
     }
   };
   apply();
-  // 跨端明暗同步：拉服务器 theme_mode（App/其他端改的明暗）→ 本地覆盖后重算（防"小程序黑色/App 浅色"不一致）
-  const syncMode = async () => {
+  // 拉当前账号自己的主题配置（预设/图案/明暗）→ 本地应用后重算（换号/换端各用各的主题）
+  const syncTheme = async () => {
     try {
+      // 老版本升级免重登：owner 还没记录时先拉 /auth/me 确认当前账号并切换主题归属
+      if (!uni.getStorageSync(OWNER_KEY)) {
+        try {
+          const { request, getUid, setUid } = await import('./api');
+          let uid = getUid();
+          if (!uid) {
+            const me = await request<{ user?: { id?: string } }>('/auth/me', 'GET');
+            uid = String(me?.user?.id || '');
+            if (uid) setUid(uid);
+          }
+          const before = String(uni.getStorageSync(OWNER_KEY) || '');
+          ensureThemeOwner(uid);
+          if (String(uni.getStorageSync(OWNER_KEY) || '') !== before) apply();
+        } catch (_) {}
+      }
       const { request } = await import('./api');
       const d = await request<Record<string, any>>('/settings/theme_config', 'GET');
-      const tm = String(d.theme_mode || '');
-      if (tm && tm !== getThemeMode()) {
+      let changed = false;
+      const tmRaw = String(d?.theme_mode || '');
+      const tm = tmRaw === 'system' ? 'follow' : tmRaw;
+      if ((tm === 'light' || tm === 'dark' || tm === 'follow') && tm !== getThemeMode()) {
         uni.setStorageSync(MODE_KEY, tm);
-        apply();
+        changed = true;
       }
+      const preset = String(d?.preset_id || '');
+      if (preset) {
+        const hex = preset.startsWith('#') ? preset : presetHexOf(preset);
+        if (hex !== getThemePrimary()) {
+          uni.setStorageSync(PRIMARY_KEY, hex);
+          changed = true;
+        }
+      }
+      if (typeof d?.skin_id === 'string' && d.skin_id !== getThemeSkin()) {
+        uni.setStorageSync(SKIN_KEY, d.skin_id);
+        changed = true;
+      }
+      if (changed) apply();
     } catch (_) {}
   };
   onShow(() => {
     apply();
-    syncMode();
+    syncTheme();
   });
   onThemeChange(apply); // 系统明暗切换（follow 模式）→ 立即重算变量+tabBar
   return { tv: vars, patternSrc, refresh: apply };

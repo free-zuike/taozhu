@@ -55,14 +55,15 @@
     <!-- 账号管理（对齐 App UsersPage embed：顶部管理头行 + 用户列表） -->
     <template v-else>
       <view class="manage-head">
-        <text class="mh-tx">成员管理（仅老板可操作）</text>
-        <text class="mh-add" @click="openForm()">+ 新增账号</text>
+        <text class="mh-tx">成员管理（{{ users.length }} 人）</text>
+        <text class="mh-add" @click="openForm()">+ 新增成员</text>
       </view>
 
-      <view v-for="u in users" :key="u.id" class="card">
+      <view v-for="u in users" :key="u.id" class="card u-card">
         <view class="row">
-          <!-- 头像圆（首字母，对齐 App UserAvatar） -->
-          <view class="u-avatar" :style="{ background: avatarBg(u) }">
+          <!-- 头像：有图显示成员头像（/auth/avatar/:id?token=），无图回落首字圆 -->
+          <image v-if="u.has_avatar" class="u-avatar-img" :src="avatarUrlOf(u)" mode="aspectFill" />
+          <view v-else class="u-avatar" :style="{ background: avatarBg(u) }">
             <text class="u-avatar-tx">{{ (u.display_name || u.username || '陶').slice(0, 1) }}</text>
           </view>
           <view class="head">
@@ -70,7 +71,7 @@
               <text class="name">{{ u.display_name || u.username }}</text>
               <text :class="['role', { admin: u.role === 'admin' }]">{{ u.role === 'admin' ? '老板' : '店员' }}</text>
             </view>
-            <text class="sub">登录 {{ u.username }}</text>
+            <text class="sub">{{ u.username }}</text>
           </view>
           <view class="head-ops">
             <text class="op" @click="openForm(u)">编辑</text>
@@ -85,7 +86,7 @@
     <view v-if="showForm" class="mask" @click="showForm = false">
       <view class="sheet" @click.stop>
         <view class="sheet-title">{{ form.id ? '编辑账号' : '新增账号' }}</view>
-        <input class="ipt" v-model="form.username" placeholder="登录名 *" />
+        <input class="ipt" v-model="form.username" type="text" placeholder="邮箱（登录账号）*  如 name@example.com" />
         <input class="ipt" v-model="form.password" password placeholder="密码（新增必填，编辑留空不改）" />
         <view class="seg">
           <view :class="['seg-item', { active: form.role === 'staff' }]" @click="form.role = 'staff'">店员</view>
@@ -104,7 +105,10 @@ import { ref } from 'vue';
 import { onShow } from '@dcloudio/uni-app';
 import { request, getToken, getApiBase, setApiBase, getRole } from '../../api';
 
-interface User { id: string; username: string; role: string; display_name?: string }
+interface User {
+  id: string; username: string; role: string; display_name?: string;
+  avatar_version?: number; has_avatar?: boolean;
+}
 
 const users = ref<User[]>([]);
 const showForm = ref(false);
@@ -325,6 +329,11 @@ function openForm(u?: User) {
   showForm.value = true;
 }
 
+/// 成员头像 URL（/auth/avatar/:id?token=&v=版本 带鉴权——小程序 image 不支持 header）
+function avatarUrlOf(u: User): string {
+  return `${getApiBase()}/api/v1/auth/avatar/${u.id}?token=${encodeURIComponent(getToken() || '')}&v=${u.avatar_version || 0}`;
+}
+
 /// 头像底色（按名字确定性取色，对齐 App UserAvatar 的色板风格）
 function avatarBg(u: User): string {
   const palettes = ['#409EFF', '#67C23A', '#E6A23C', '#F56C6C', '#909399', '#9C27B0'];
@@ -338,7 +347,13 @@ async function save() {
   const username = form.value.username.trim();
   const password = form.value.password;
   if (!username) {
-    uni.showToast({ title: '请填写登录名', icon: 'none' });
+    uni.showToast({ title: '请填写邮箱（登录账号）', icon: 'none' });
+    return;
+  }
+  // 新增账号登录名用邮箱（与登录页「邮箱 / 账号」一致）；编辑已有非邮箱老账号允许保留原值
+  const editingOld = form.value.id ? (users.value.find((x) => x.id === form.value.id)?.username || '') : '';
+  if ((!form.value.id || username !== editingOld) && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(username)) {
+    uni.showToast({ title: '请填写正确的邮箱地址（如 name@example.com）', icon: 'none' });
     return;
   }
   if (password && password.length < 6) {
@@ -397,18 +412,20 @@ function remove(u: User) {
 .mh-tx { font-size: 24rpx; color: var(--text-sub); }
 .mh-add { font-size: 28rpx; color: var(--primary); font-weight: 600; }
 .card { background: var(--card-bg); border-radius: 24rpx; border: var(--card-border); padding: 24rpx; margin-bottom: 16rpx; }
+.u-card { padding: 22rpx 20rpx; border-radius: 20rpx; margin-bottom: 14rpx; }
 .row { display: flex; align-items: center; }
-.u-avatar { width: 72rpx; height: 72rpx; border-radius: 50%; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-.u-avatar-tx { color: #fff; font-size: 32rpx; font-weight: bold; }
-.head { flex: 1; min-width: 0; margin-left: 20rpx; display: flex; flex-direction: column; gap: 4rpx; }
+.u-avatar, .u-avatar-img { width: 88rpx; height: 88rpx; border-radius: 50%; flex-shrink: 0; }
+.u-avatar { display: flex; align-items: center; justify-content: center; }
+.u-avatar-tx { color: #fff; font-size: 36rpx; font-weight: bold; }
+.head { flex: 1; min-width: 0; margin-left: 22rpx; display: flex; flex-direction: column; gap: 6rpx; }
 .head-top { display: flex; align-items: center; }
-.name { font-size: 30rpx; font-weight: bold; }
-.role { margin-left: 12rpx; font-size: 22rpx; color: var(--primary); background: var(--primary-soft); border-radius: 8rpx; padding: 2rpx 12rpx; }
+.name { font-size: 30rpx; font-weight: bold; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.role { margin-left: 12rpx; font-size: 22rpx; color: var(--primary); background: var(--primary-soft); border-radius: 8rpx; padding: 2rpx 12rpx; flex-shrink: 0; }
 .role.admin { color: #f56c6c; background: var(--danger-bg); }
-.sub { font-size: 23rpx; color: var(--text-sub); }
+.sub { font-size: 24rpx; color: var(--text-sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .head-ops { display: flex; align-items: center; margin-left: 8rpx; flex-shrink: 0; }
-.op { color: var(--primary); font-size: 26rpx; }
-.del { margin-left: 28rpx; color: #f56c6c; font-size: 26rpx; }
+.op { color: var(--primary); font-size: 26rpx; padding: 8rpx 10rpx; }
+.del { margin-left: 4rpx; color: #f56c6c; font-size: 26rpx; padding: 8rpx 10rpx; }
 .empty { color: var(--text-sub); text-align: center; padding: 60rpx 0; font-size: 26rpx; }
 .mask { position: fixed; left: 0; right: 0; top: 0; bottom: 0; background: rgba(0,0,0,0.4); display: flex; align-items: flex-end; z-index: 100; }
 .sheet { width: 100%; background: var(--sheet-bg); border-radius: 24rpx 24rpx 0 0; padding: 40rpx 32rpx; box-sizing: border-box; }

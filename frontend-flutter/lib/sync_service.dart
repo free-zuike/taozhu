@@ -1530,6 +1530,14 @@ class SyncService {
       final name = '${u['display_name'] ?? u['username'] ?? ''}';
       if (name.isNotEmpty) await Api.instance.setUsername(name);
       await Api.instance.setAccount('${u['username'] ?? ''}');
+      final uid = '${u['id'] ?? ''}';
+      if (uid.isNotEmpty) {
+        await Api.instance.setUid(uid);
+        // 主题按账号隔离（老版本升级/重启免重登时也能切入本人主题）
+        try {
+          await ThemeConfig.instance.ensureOwner(uid);
+        } catch (_) {}
+      }
       final avatarState = await syncAvatarCache(u);
       if (avatarState != null) await Api.instance.setAvatar(avatarState);
       return true;
