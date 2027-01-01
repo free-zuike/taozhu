@@ -147,12 +147,16 @@ const skinPreview = (): string => {
 onShow(async () => {
   if (!getToken()) return;
   try {
-    const d = await request<{ preset_id?: string; skin_id?: string; bg_enabled?: boolean }>('/settings/theme_config', 'GET');
-    if (d?.preset_id) cur.value = d.preset_id;
-    if (d?.skin_id) curSkin.value = d.skin_id;
-    if (d?.preset_id || d?.skin_id) {
-      applyLocal();
+    const d = await request<{ preset_id?: string; skin_id?: string; bg_enabled?: boolean; theme_mode?: string }>('/settings/theme_config', 'GET');
+    let changed = false;
+    if (d?.preset_id && cur.value !== d.preset_id) { cur.value = d.preset_id; changed = true; }
+    if (typeof d?.skin_id === 'string' && curSkin.value !== d.skin_id) { curSkin.value = d.skin_id; changed = true; }
+    const tm = d?.theme_mode === 'system' ? 'follow' : d?.theme_mode;
+    if ((tm === 'light' || tm === 'dark' || tm === 'follow') && mode.value !== tm) {
+      mode.value = tm;
+      changed = true;
     }
+    if (changed) applyLocal();
   } catch (e) {
     // 未配置使用默认
   }

@@ -117,14 +117,15 @@ class Api {
     }
   }
 
-  /// 只清登录态（token/角色/账号/头像），**保留本地数据库与接口缓存（本地快照）**：
+  /// 只清登录态（token/角色/头像），**保留本地数据库与接口缓存（本地快照）**：
   /// 「退出登录」用——同一账号重登仍离线秒开、本地可用逻辑不丢（用户"退出登录再重新登录
   /// 失去了本地可用的逻辑"）；换账号由 clearLocalData 负责清缓存防串号。
+  /// 保留 _accountKey：登录页靠它识别"上次登录的是哪个账号"，换号登录时才能清库
+  /// （此前退出即清掉 → 退出后换号登录检测不到账号变化、旧账号本地库/待推送队列残留）。
   Future<void> clearAuthOnly() async {
     final p = await SharedPreferences.getInstance();
     p.remove(_tokenKey);
     p.remove(_roleKey);
-    p.remove(_accountKey);
     p.remove(_avatarKey);
     p.remove(_refreshTokenKey);
     // 保留 _usernameKey：本地库在，重登同账号显示名不丢；切换账号清库时一并清

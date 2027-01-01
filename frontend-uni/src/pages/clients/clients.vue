@@ -32,7 +32,7 @@
         </view>
         <view class="stat-divider"></view>
         <view class="stat">
-          <text class="stat-num" :class="Number(c.debt || 0) > 0 ? 'red' : 'green'">¥{{ fmtByUnit(c.debt, c.round_unit) }}</text>
+          <text class="stat-num" :class="Number(c.debt || 0) > 0 ? 'red' : 'green'">¥{{ fmtByUnit(c.debt, displayUnitOf(c.round_stage, c.round_unit)) }}</text>
           <text class="stat-label">欠款</text>
         </view>
         <view class="stat-divider"></view>
@@ -107,7 +107,7 @@ import { ref, computed } from 'vue';
 ;
 ;
 import { request, getToken, appLog } from '../../api';
-import { fmtAmount, fmtByUnit } from '../../utils/money';
+import { fmtAmount, fmtByUnit, displayUnitOf } from '../../utils/money';
 
 interface Client {
   id: string;

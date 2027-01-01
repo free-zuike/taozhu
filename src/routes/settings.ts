@@ -34,12 +34,15 @@ settingsRouter.get('/theme_config', authMiddleware(), async (c) => {
   const raw = await readThemeRaw(c.env.DB, me);
   let cfg: Record<string, string> = {};
   if (raw) { try { cfg = JSON.parse(raw) as Record<string, string>; } catch (_) {} }
-  return c.json({
+  // bg_enabled 仅在配置里确实存在时返回：否则"未配置过"会返回 false，客户端把它当"显式关闭"
+  // 覆盖本地默认（店员首次拉取被关掉背景图案）
+  const out: Record<string, unknown> = {
     preset_id: cfg.preset_id ?? '',
     skin_id: cfg.skin_id ?? '',
-    bg_enabled: cfg.bg_enabled === '1' || cfg.bg_enabled === 'true',
     theme_mode: cfg.theme_mode ?? '',
-  });
+  };
+  if (cfg.bg_enabled !== undefined) out.bg_enabled = cfg.bg_enabled === '1' || cfg.bg_enabled === 'true';
+  return c.json(out);
 });
 
 settingsRouter.put('/theme_config', authMiddleware(), async (c) => {

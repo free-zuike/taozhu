@@ -219,6 +219,7 @@ describe('主题配置（/settings/theme_config 按用户隔离）', () => {
     // 店员未配置：返回空（不套用老板主题）
     const before = (await (await call(env, 'GET', '/api/v1/settings/theme_config', st)).json()) as Record<string, unknown>;
     expect(before).toMatchObject({ preset_id: '', skin_id: '', theme_mode: '' });
+    expect('bg_enabled' in before).toBe(false); // 未配置不返回 bg_enabled（防止覆盖客户端本地背景开关）
     // 店员保存自己的（不再 403）
     expect((await call(env, 'PUT', '/api/v1/settings/theme_config', st, {
       preset_id: 'green', skin_id: 'bamboo', bg_enabled: false, theme_mode: 'light',

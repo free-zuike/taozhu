@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
@@ -57,6 +58,9 @@ class _BottomShellState extends State<BottomShell> with WidgetsBindingObserver {
     });
     // 启动同步：首次 full，后续增量 pull + 推送待发（静默）
     SyncService.sync();
+    // Web 无本地同步流程（sync() 直接 return）：补拉一次 /auth/me 确认当前账号 id，
+    // 主题归属（按账号隔离）+ WS 主题广播过滤都依赖 uid（老会话/升级后直接进主界面时补齐）
+    if (kIsWeb) unawaited(_bootstrapWebSession());
     // 实时同步：保持 WebSocket 连接，服务端有变更立即拉取（断线自动重连）
     RealtimeSync.instance.start();
     // 微信/系统「分享图片 → 陶朱」：领取待处理分享并自动识别记账（可修改后保存）
@@ -64,6 +68,25 @@ class _BottomShellState extends State<BottomShell> with WidgetsBindingObserver {
     // 强制更新检查：启动延迟静默查 latest-version 的 min_supported，当前版本低于最低支持 →
     // 弹不可关闭的更新窗（更新检查属网络动作，网络失败/Web 静默跳过，不违背本地优先）
     _checkForceUpdate();
+  }
+
+  /// Web 启动补齐当前账号 id + 主题归属（主题按账号隔离；Web 无 syncMyProfile 流程）
+  Future<void> _bootstrapWebSession() async {
+    try {
+      if (!await Api.instance.hasToken()) return;
+      final d = await Api.instance.get('/auth/me');
+      final u = d['user'] as Map?;
+      final uid = '${u?['id'] ?? ''}';
+      if (uid.isEmpty) return;
+      await Api.instance.setUid(uid);
+      if (u != null) {
+        await Api.instance.setUsername('${u['display_name'] ?? u['username'] ?? ''}');
+        await Api.instance.setAccount('${u['username'] ?? ''}');
+        await Api.instance.setAvatar(u['avatar'] != null);
+      }
+      await ThemeConfig.instance.ensureOwner(uid);
+      if (mounted) setState(() {});
+    } catch (_) {}
   }
 
   /// 收到分享图片：弹窗选「出货/进货」→ 打开对应记单页自动识别填行（草稿可修改，确认后才保存）

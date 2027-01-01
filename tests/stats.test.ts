@@ -173,6 +173,17 @@ describe('统计区间', () => {
     expect(all.first_date).toBe('2026-07-01');
   });
 
+  it('happened_at 带时间后缀：first_date 规范为日期、区间端点当天不漏', async () => {
+    await env.DB.prepare('INSERT INTO sale_items (id, sale_id, client_id, item_id, unit, quantity, sale_price, cost_price, amount, happened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind('si-ts', 's-ts', 'c-a', 'i-1', '斤', 5, 2, 1, 10, '2026-08-05T10:00:00Z').run();
+    const ya = (await (await call(env, 'GET', '/api/v1/stats/years?client_id=c-a', token)).json()) as { years: number[]; first_date: string };
+    expect(ya.first_date).toBe('2026-07-01');
+    expect(ya.years).toContain(2026);
+    // 单日区间 [2026-08-05, 2026-08-05] 应包含带时间后缀的当天记录
+    const s = (await (await call(env, 'GET', '/api/v1/stats/summary?start=2026-08-05&end=2026-08-05&client_id=c-a', token)).json()) as { sales_total: number };
+    expect(s.sales_total).toBe(10);
+  });
+
   it('clients 无区间=全部历史累计', async () => {
     const res = await call(env, 'GET', '/api/v1/stats/clients', token);
     const d = (await res.json()) as { clients: Array<{ name: string; sales_total: number }> };

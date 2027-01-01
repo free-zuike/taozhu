@@ -14,19 +14,22 @@ import type { AuthUser, Env } from '../types';
 type V = { user: AuthUser };
 export const statsRouter = new Hono<{ Bindings: Env; Variables: V }>();
 
-/** 日期区间过滤（含端点），与 SQL `happened_at >= start AND happened_at <= end` 语义一致；
- *  NULL/空串视为无日期、不参与统计（真实流水记录均有日期）。 */
+/** 日期统一取前 10 位（YYYY-MM-DD）：历史/导入数据 happened_at 可能带时间后缀
+ *  （2026-08-05T10:00:00Z），直接字符串比较会把当天记录排除在 end=2026-08-05 之外。 */
+const day = (h: string | null | undefined) => (h ?? '').slice(0, 10);
+
+/** 日期区间过滤（含端点）；NULL/空串视为无日期、不参与统计（真实流水记录均有日期）。 */
 function inRange(h: string | null | undefined, start?: string, end?: string): boolean {
-  const s = h ?? '';
+  const s = day(h);
   if (!s) return false;
-  if (start && s < start) return false;
-  if (end && s > end) return false;
+  if (start && s < day(start)) return false;
+  if (end && s > day(end)) return false;
   return true;
 }
-/** 截止日过滤（无起点）：等同 SQL `happened_at <= end`。 */
+/** 截止日过滤（无起点）。 */
 function leDate(h: string | null | undefined, end: string): boolean {
-  const s = h ?? '';
-  return s !== '' && s <= end;
+  const s = day(h);
+  return s !== '' && s <= day(end);
 }
 
 statsRouter.use('*', authMiddleware());
@@ -310,8 +313,9 @@ statsRouter.get('/years', async (c) => {
   for (const x of rows) {
     const h = x.happened_at ?? '';
     if (!h) continue;
-    yearSet.add(h.slice(0, 4));
-    if (!first || h < first) first = h;
+    const d = h.slice(0, 10);
+    yearSet.add(d.slice(0, 4));
+    if (!first || d < first) first = d;
   }
   return c.json({
     years: [...yearSet].map((y) => Number(y)).filter((n) => Number.isInteger(n) && n >= 2000).sort((a, b) => a - b),
