@@ -279,7 +279,22 @@ double _roundVal(TemplateData d, double v) {
   double total = 0;
   for (final s in d.sales) {
     final orderDate = _date(s['happened_at']);
-    for (final it in ((s['items'] as List?) ?? []).cast<Map<String, dynamic>>()) {
+    final items = ((s['items'] as List?) ?? const []).cast<Map<String, dynamic>>();
+    if (items.isEmpty) {
+      // 行级/无 items 的平铺销售记录：按单据日期与 total/amount 计入（与 TS 端 saleLines 对齐）
+      final dd = orderDate;
+      if (dd.length < 10) continue;
+      final dy = int.tryParse(dd.substring(0, 4)) ?? 0;
+      final dm = int.tryParse(dd.substring(5, 7)) ?? 0;
+      if (dy != y || dm != m) continue;
+      final day = int.tryParse(dd.substring(8, 10)) ?? 1;
+      if (day < 1 || day > daysInMonth) continue;
+      final v = _roundVal(d, _num(s['total'] ?? s['amount']));
+      arr[day - 1] += v;
+      total += v;
+      continue;
+    }
+    for (final it in items) {
       final id = '${it['happened_at'] ?? ''}';
       final dd = id.length >= 10 ? id.substring(0, 10) : orderDate;
       if (dd.length < 10) continue;
