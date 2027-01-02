@@ -81,7 +81,8 @@ class _LoginPageState extends State<LoginPage> {
       // 双 token：refresh_token 本地保存（access 过期后静默刷新用；旧版单 token 无此字段跳过）
       final rt = d['refresh_token'] as String?;
       if (rt != null && rt.isNotEmpty) await Api.instance.setRefreshToken(rt);
-      await Api.instance.setRole('${(d['user'] as Map?)?['role'] ?? ''}');
+      final role = '${(d['user'] as Map?)?['role'] ?? ''}';
+      await Api.instance.setRole(role);
       // 登录账号本地缓存（离线时账号设置页也显示）
       final newAccount = '${(d['user'] as Map?)?['username'] ?? ''}';
       await Api.instance.setAccount(newAccount);
@@ -108,7 +109,7 @@ class _LoginPageState extends State<LoginPage> {
       } catch (_) {}
       Api.resetAuthExpired(); // 登录成功后复位失效标志——下次登录态失效可再次自动跳转
       if (!mounted) return;
-      appLog('auth', '登录成功', level: 'info');
+      appLog('auth', '登录成功：$newAccount${role.isNotEmpty ? '（${role == 'admin' ? '老板' : '店员'}）' : ''}', level: 'info');
       // 金额舍入口径初始化：读本地缓存 + 后台拉服务器配置（记单/统计/收款本地计算用同口径）
       Money.ensure();
       Navigator.of(context)

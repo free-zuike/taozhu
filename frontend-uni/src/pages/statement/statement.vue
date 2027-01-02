@@ -17,14 +17,14 @@
         <view :class="['seg-item', { active: period === 'custom' }]" @click="applyPeriod('custom')">自定义</view>
       </view>
 
-      <!-- 自定义账期时才显示日期选择（对齐 App：本月/上月/账期本期/账期上期自动算起止） -->
+      <!-- 自定义账期时才显示日期选择（对齐 App：可选到具体某天，几月几日 到 几月几日） -->
       <view v-if="period === 'custom'" class="dates">
-        <picker class="ipt" mode="date" fields="month" :value="from.slice(0, 7)" @change="onFrom">
-          <view class="date-pick">{{ from.slice(0, 7) }}</view>
+        <picker class="ipt" mode="date" :value="from" @change="onFrom">
+          <view class="date-pick">{{ from }}</view>
         </picker>
         <text class="to">至</text>
-        <picker class="ipt" mode="date" fields="month" :value="to.slice(0, 7)" @change="onTo">
-          <view class="date-pick">{{ to.slice(0, 7) }}</view>
+        <picker class="ipt" mode="date" :value="to" @change="onTo">
+          <view class="date-pick">{{ to }}</view>
         </picker>
       </view>
 
@@ -265,26 +265,20 @@ function today(): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-/// 年月直接选择（对齐"直接选年月"）：开始月=该月 1 号，结束月=该月最后一天
+/// 起止日期直接选到日（几月几日，对齐 App 的日期选择器）：交叉时自动纠偏为合法区间
 function onFrom(e: { detail: { value: string } }) {
-  const v = e.detail.value; // YYYY-MM
+  const v = e.detail.value; // YYYY-MM-DD
   if (!v) return;
-  from.value = `${v}-01`;
-  const end = monthEnd(v);
-  if (!to.value || to.value.slice(0, 7) < v) to.value = end;
+  from.value = v;
+  if (!to.value || to.value < v) to.value = v;
   period.value = 'custom';
 }
 function onTo(e: { detail: { value: string } }) {
   const v = e.detail.value;
   if (!v) return;
-  to.value = monthEnd(v);
-  if (!from.value || from.value.slice(0, 7) > v) from.value = `${v}-01`;
+  to.value = v;
+  if (!from.value || from.value > v) from.value = v;
   period.value = 'custom';
-}
-function monthEnd(ym: string): string {
-  const [y, m] = ym.split('-').map(Number);
-  const last = new Date(y, m, 0).getDate();
-  return `${y}-${String(m).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
 }
 
 function applyPeriod(p: 'month' | 'last' | 'cycle' | 'cycleLast' | 'custom') {

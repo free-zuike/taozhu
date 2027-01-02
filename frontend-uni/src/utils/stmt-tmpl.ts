@@ -138,12 +138,51 @@ function numU(v: number, unit: string): string {
   return (Math.round(v * 100) / 100).toFixed(2);
 }
 
-/// 出货按日聚合（from 所在月 1..月末，无数据日=0）
-function dailyOf(d: TemplateData): { days: number[]; total: number } {
+interface DailyInfo { days: number[]; labels: string[]; total: number; rangeMode: boolean; }
+
+/// 出货按日聚合：
+/// - 同月账期：from 所在月 1..月末（无数据日=0）——月历模板（标准/多栏）行为不变；
+/// - 跨月自定义账期：按 [from..to] 整段逐日展开（days/labels 对应实际日期），聚合整段数据
+///   （修复"自定义生成的数据只有单月（只算 from 所在月）"）。
+function dailyOf(d: TemplateData): DailyInfo {
   const y = parseInt(d.from.slice(0, 4), 10) || new Date().getFullYear();
   const m = parseInt(d.from.slice(5, 7), 10) || new Date().getMonth() + 1;
+  const fromD = parseInt(d.from.slice(8, 10), 10) || 1;
+  const toY = parseInt(d.to.slice(0, 4), 10) || y;
+  const toM = parseInt(d.to.slice(5, 7), 10) || m;
+  const toD = parseInt(d.to.slice(8, 10), 10) || fromD;
+  if (y !== toY || m !== toM) {
+    const start = Date.UTC(y, m - 1, fromD);
+    const end = Date.UTC(toY, toM - 1, toD);
+    const n = Math.floor((end - start) / 86400000) + 1;
+    if (n > 0 && n <= 3660) {
+      const idx = new Map<string, number>();
+      const labels: string[] = [];
+      for (let i = 0; i < n; i++) {
+        const dt = new Date(start + i * 86400000);
+        const yy = dt.getUTCFullYear();
+        const mm = dt.getUTCMonth() + 1;
+        const dd = dt.getUTCDate();
+        idx.set(`${String(yy).padStart(4, '0')}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`, i);
+        labels.push(`${yy}.${mm}.${dd}`);
+      }
+      const arr = new Array<number>(n).fill(0);
+      let total = 0;
+      for (const s of d.sales) {
+        for (const l of saleLines(s)) {
+          const i = idx.get(l.date);
+          if (i === undefined) continue;
+          const v = roundVal(d, l.amount);
+          arr[i] += v;
+          total += v;
+        }
+      }
+      return { days: arr, labels, total, rangeMode: true };
+    }
+  }
   const daysInMonth = new Date(y, m, 0).getDate();
   const arr = new Array<number>(daysInMonth).fill(0);
+  const labels = Array.from({ length: daysInMonth }, (_, i) => `${y}.${m}.${i + 1}`);
   let total = 0;
   for (const s of d.sales) {
     for (const l of saleLines(s)) {
@@ -159,7 +198,7 @@ function dailyOf(d: TemplateData): { days: number[]; total: number } {
       total += v;
     }
   }
-  return { days: arr, total };
+  return { days: arr, labels, total, rangeMode: false };
 }
 
 /// 出货明细行（每件商品一行；行级/整单两种数据形态统一）
@@ -190,7 +229,10 @@ function replaceVars(text: string, d: TemplateData): string {
     for (let i = from; i <= to && i <= daily.days.length; i++) s += daily.days[i - 1];
     return fmtMoneyU(s, d.displayUnit);
   };
-  let line = text
+  let line = text;
+  // 跨月自定义账期：标题「{月}月份账单」改为显示完整账期（单月行为不变）
+  if (daily.rangeMode) line = line.replaceAll('{月}月份账单', `${d.from} 至 ${d.to} 账单`);
+  line = line
       .replaceAll('{店铺}', d.clientName)
       .replaceAll('{账期}', `${d.from} 至 ${d.to}`)
       .replaceAll('{年}', `${fromY}`)
@@ -394,20 +436,23 @@ function finalizeRows(rows: GridCell[][], d: TemplateData): GridCell[][] {
 }
 
 function multiColBill(d: TemplateData, perCol = 10, withTitle = true): GridCell[][] {
-  const daily = dailyOf(d).days;
+  const info = dailyOf(d);
+  const daily = info.days;
   const n = daily.length;
-  const cols = Math.ceil(n / perCol);
-  const y = parseInt(d.from.slice(0, 4), 10) || new Date().getFullYear();
+  const cols = n === 0 ? 1 : Math.ceil(n / perCol);
   const m = parseInt(d.from.slice(5, 7), 10) || new Date().getMonth() + 1;
   const rows: GridCell[][] = [];
-  if (withTitle) rows.push([gridCell(`${d.clientName}${m}月份账单`, 'center', true)]);
+  if (withTitle) {
+    // 跨月自定义账期显示完整区间（单月保持 N月份账单）
+    rows.push([gridCell(info.rangeMode ? `${d.clientName} ${d.from} 至 ${d.to} 账单` : `${d.clientName}${m}月份账单`, 'center', true)]);
+  }
   rows.push(Array.from({ length: cols }, () => [gridCell('日期', 'center', true), gridCell('营业额', 'center', true)]).flat());
   for (let r = 0; r < perCol; r++) {
     const line: GridCell[] = [];
     for (let cc = 0; cc < cols; cc++) {
       const day = cc * perCol + r + 1;
       if (day <= n) {
-        line.push(gridCell(`${y}.${m}.${day}`, 'center'));
+        line.push(gridCell(info.labels[day - 1], 'center'));
         line.push(gridCell(numU(daily[day - 1], d.displayUnit), 'center'));
       } else {
         line.push(gridCell('', 'center'));
@@ -467,7 +512,8 @@ function renderComps(cfg: XlsCfg, d: TemplateData): GridCell[][] {
         for (let i = 0; i < daily.days.length; i++) {
           const v = daily.days[i];
           total += v;
-          rows.push([gridCell(`${i + 1}日`, 'left'), gridCell(fmtMoneyU(v, d.displayUnit), 'center')]);
+          const label = daily.rangeMode ? daily.labels[i] : `${i + 1}日`;
+          rows.push([gridCell(label, 'left'), gridCell(fmtMoneyU(v, d.displayUnit), 'center')]);
         }
         rows.push([gridCell('总计', 'center'), gridCell(fmtMoneyU(total, d.displayUnit), 'center')]);
         break;
@@ -487,12 +533,118 @@ function renderComps(cfg: XlsCfg, d: TemplateData): GridCell[][] {
   return rows;
 }
 
+/// 跨月自定义账期的网格日行重排：月历模板固定 1..31 日（单月语义），跨月时按账期实际日期
+/// 逐日重生成日行（单栏逐日=每天一行；多栏=保持模板列数、行数按天数扩展），并重映射后续行
+/// =sum(...) 引用坐标（合计/小计/总计公式仍覆盖整段数据）。返回 null=模板不适合重排 → 原渲染。
+function rangeDayGridRows(cfg: XlsCfg, d: TemplateData, daily: DailyInfo, dayVarRe: RegExp): GridCell[][] | null {
+  const idxs: number[] = [];
+  for (let ri = 0; ri < cfg.grid.length; ri++) {
+    if (cfg.grid[ri].some((c) => dayVarRe.test(c.t))) idxs.push(ri);
+  }
+  if (idxs.length === 0) return null;
+  const firstIdx = idxs[0];
+  const lastIdx = idxs[idxs.length - 1];
+  if (idxs.length !== lastIdx - firstIdx + 1) return null;
+  const pattern = cfg.grid[firstIdx];
+  const dateRe = /\{月\}月\d{1,2}日/;
+  const valRe = /\{\d{1,2}日销售额\}|\{\d{1,2}日\}/;
+  const dateIdx: number[] = [];
+  const valIdx: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    if (dateRe.test(pattern[i].t)) dateIdx.push(i);
+    else if (valRe.test(pattern[i].t)) valIdx.push(i);
+  }
+  const slots = Math.min(dateIdx.length, valIdx.length);
+  if (slots === 0) return null;
+  const n = daily.days.length;
+  if (n === 0) return null;
+  const copyCell = (s: GridCell, t: string): GridCell => ({ ...s, t });
+  const genRow = (slotDayIdx: number[]): GridCell[] => {
+    const row: GridCell[] = [];
+    for (let i = 0; i < pattern.length; i++) {
+      const s = pattern[i];
+      const di = dateIdx.indexOf(i);
+      if (di >= 0 && di < slots) {
+        const k = slotDayIdx[di];
+        row.push(copyCell(s, k >= 0 && k < n ? daily.labels[k] : ''));
+        continue;
+      }
+      const vi = valIdx.indexOf(i);
+      if (vi >= 0 && vi < slots) {
+        const k = slotDayIdx[vi];
+        row.push(copyCell(s, k >= 0 && k < n ? fmtMoneyU(daily.days[k], d.displayUnit) : ''));
+        continue;
+      }
+      row.push(copyCell(s, s.t.replace(dateRe, '').replace(valRe, '')));
+    }
+    return row;
+  };
+  const dayRows: GridCell[][] = [];
+  if (slots === 1) {
+    // 单栏逐日：一天一行（行数=账期天数；模板 31 行不够时自动扩展）
+    for (let i = 0; i < n; i++) dayRows.push(genRow([i]));
+  } else {
+    // 多栏（列=槽位数，列优先铺排）：行数=ceil(天数/槽位数)，列数与模板一致（公式列引用不变）
+    const perCol = Math.ceil(n / slots);
+    for (let r = 0; r < perCol; r++) {
+      dayRows.push(genRow(Array.from({ length: slots }, (_, cc) => cc * perCol + r)));
+    }
+  }
+  const oldCount = lastIdx - firstIdx + 1;
+  const newCount = dayRows.length;
+  const oldFirstExcel = firstIdx + 1;
+  const oldLastExcel = lastIdx + 1;
+  const delta = newCount - oldCount;
+  const remapFormula = (t: string): string => {
+    if (!t.trimStart().startsWith('=')) return t;
+    return t.replace(/([A-Za-z]+)(\d+)/g, (mm, col: string, rs: string) => {
+      const r = parseInt(rs, 10);
+      let nr = r;
+      if (r >= oldFirstExcel && r <= oldLastExcel) {
+        if (oldCount > 1 && newCount > 1) {
+          const ratio = (r - oldFirstExcel) / (oldCount - 1);
+          nr = oldFirstExcel + Math.round(ratio * (newCount - 1));
+        } else {
+          nr = oldFirstExcel;
+        }
+      } else if (r > oldLastExcel) {
+        nr = r + delta;
+      }
+      return `${col}${nr}`;
+    });
+  };
+  const out: GridCell[][] = [];
+  for (let ri = 0; ri < cfg.grid.length; ri++) {
+    if (ri === firstIdx) { out.push(...dayRows); continue; }
+    if (ri > firstIdx && ri <= lastIdx) continue; // 旧日行模板被生成行替换
+    const row = cfg.grid[ri];
+    if (row.some((c) => c.t.includes('{月账单}'))) {
+      const onlyRow = cfg.grid.length <= 1;
+      out.push(...multiColBill(d, 10, onlyRow));
+      continue;
+    }
+    out.push(row.map((c, cc) => gridCell(
+      replaceVars(remapFormula(c.t), d),
+      cc < cfg.colAligns.length && cfg.colAligns[cc] ? cfg.colAligns[cc] : c.a,
+      c.b, c.g, c.rs, c.cs, c.bt, c.br, c.bb, c.bl)));
+  }
+  return out;
+}
+
 function renderGrid(cfg: XlsCfg, d: TemplateData, evalSum = true): GridCell[][] {
   const out: GridCell[][] = [];
   const daily = dailyOf(d);
   const dayRowIdx = new Set<number>();
   const dayVarRe = /\{\d{1,2}日销售额\}|\{月\}月\d{1,2}日/;
   const hasMonthBill = cfg.grid.some((r) => r.some((c) => c.t.includes('{月账单}')));
+  // 跨月自定义账期（且非 {月账单} 宏模板）：日行按账期实际日期重排（整段数据都算进去）
+  if (daily.rangeMode && !hasMonthBill) {
+    const rangeRows = rangeDayGridRows(cfg, d, daily, dayVarRe);
+    if (rangeRows) {
+      if (evalSum) evalFormulas(rangeRows, d.displayUnit);
+      return rangeRows.filter((r) => r.some((c) => c.t.trim()));
+    }
+  }
   const maxDay = daily.days.length;
   const trimDay = (text: string): string => {
     let t = text.replace(/\{(\d{1,2})日销售额\}/g, (mm, g1) => {

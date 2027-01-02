@@ -6,6 +6,7 @@ import '../api.dart';
 import '../realtime_sync.dart';
 import '../share_inbox.dart';
 import '../sync_service.dart';
+import '../log.dart';
 import '../theme.dart';
 import '../version.dart';
 import '../utils/github_release.dart';
@@ -57,7 +58,12 @@ class _BottomShellState extends State<BottomShell> with WidgetsBindingObserver {
       if (mounted) setState(() => _isStaff = r == 'staff');
     });
     // 启动同步：首次 full，后续增量 pull + 推送待发（静默）
-    SyncService.sync();
+    // reason='enter'：登录/冷启动进入系统 → 同步结果无论是否 0 条都写一条日志（登录后自动同步完成）
+    SyncService.sync(reason: 'enter');
+    if (kIsWeb) {
+      // Web 无本地同步流程（sync() 直接 return）：也记一条，登录后日志页可确认
+      appLog('sync', 'Web 端直连服务器：登录后无需本地同步（数据实时读取）', level: 'info');
+    }
     // Web 无本地同步流程（sync() 直接 return）：补拉一次 /auth/me 确认当前账号 id，
     // 主题归属（按账号隔离）+ WS 主题广播过滤都依赖 uid（老会话/升级后直接进主界面时补齐）
     if (kIsWeb) unawaited(_bootstrapWebSession());

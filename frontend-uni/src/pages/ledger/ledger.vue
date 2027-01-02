@@ -9,16 +9,16 @@
       <input class="search" v-model="searchQ" placeholder="搜索商品 / 店铺 / 备注" confirm-type="search" />
     </view>
 
-    <!-- 月度卡（对齐 App：左侧年月两层点击切换 + 竖线 + 右侧四列统计；列表全量，月份只影响统计卡） -->
+    <!-- 月度卡（对齐 App：左侧日期区间点击切换 + 竖线 + 右侧三列统计；列表全量，区间只影响统计卡） -->
     <view class="month-card">
-      <picker class="month-left" mode="date" fields="month" :value="monthVal" @change="onPickMonth">
-        <text class="month-y">{{ selYear }}年</text>
+      <view class="month-left" @click="openRange">
+        <text class="month-y">{{ rangeYearLabel }}</text>
         <view class="month-row">
-          <text class="month-m">{{ selMonth }}月</text>
+          <text class="month-m">{{ rangeBigLabel }}</text>
           <text class="month-caret">▾</text>
         </view>
-        <text class="month-tip">点击切换</text>
-      </picker>
+        <text class="month-tip">{{ rangeCustom ? '自定义区间' : '点击切换区间' }}</text>
+      </view>
       <view class="mdivider"></view>
       <view class="mcols">
         <view class="mcol"><text class="ml">售出</text><text class="mv" style="color:var(--primary)">¥{{ fmtNum(mSold) }}</text></view>
@@ -173,6 +173,29 @@
         </scroll-view>
       </view>
     </view>
+    <!-- 统计日期区间选择弹层（对齐 App：可选 几月几日 到 几月几日；本月/上月快捷） -->
+    <view v-if="rangeDlg" class="mask" @click="rangeDlg = false">
+      <view class="sheet" @click.stop>
+        <view class="sheet-title">选择统计日期区间</view>
+        <view class="range-quick">
+          <view class="range-chip" @click="pickQuickRange(0)">本月</view>
+          <view class="range-chip" @click="pickQuickRange(-1)">上月</view>
+        </view>
+        <view class="form-row v">
+          <text class="f-label">开始日期</text>
+          <picker class="ipt" mode="date" :value="rFrom" @change="onRangeFrom">
+            <view class="date-pick">{{ rFrom }}</view>
+          </picker>
+        </view>
+        <view class="form-row v">
+          <text class="f-label">结束日期</text>
+          <picker class="ipt" mode="date" :value="rTo" @change="onRangeTo">
+            <view class="date-pick">{{ rTo }}</view>
+          </picker>
+        </view>
+        <button class="btn-save" @click="applyRange">确定</button>
+      </view>
+    </view>
   </view>
 </template>
 
@@ -268,29 +291,88 @@ function showAttach(entity: string, id: string, fbEntity = '', fbId = '') {
   });
 }
 
-// ── 月份/店铺筛选 ──
+// ── 统计日期区间/店铺筛选 ──
 const selYear = ref(new Date().getFullYear());
 const selMonth = ref(new Date().getMonth() + 1);
 const pad = (n: number) => String(n).padStart(2, '0');
-const monthVal = computed(() => `${selYear.value}-${pad(selMonth.value)}`);
 /// 月份选择后列表滚动目标（scroll-into-view 需要变化才触发，先清空再设置）
 const scrollTarget = ref('');
-// 年月直接选择（对齐对账单 fields=month 原生选择器；不提供未来月，无需钳制）
-function onPickMonth(e: { detail: { value: string } }) {
-  const [y, m] = e.detail.value.split('-').map(Number);
-  if (y && m >= 1 && m <= 12) {
-    selYear.value = y;
-    selMonth.value = m;
-    loadMonthly();
-    // 双向联动对齐 App：选月份 → 列表滚到该月第一条（列表仍全量，不按月过滤）
-    const prefix = `${y}-${pad(m)}`;
-    const g = saleGroups.value.find((x) => x.date.startsWith(prefix));
-    if (g) {
-      monthJumpUntil = Date.now() + 600; // 程序化滚动期间忽略滚动联动
-      scrollTarget.value = '';
-      nextTick(() => { scrollTarget.value = `day-${g.date}`; });
-    }
+// 统计卡日期区间（对齐 App）：默认本月整月；点卡片左侧可选「几月几日 到 几月几日」。
+// 手选区间（rangeCustom=true）时列表滚动不再覆盖所选区间；本月/上月快捷恢复按月联动。
+const rangeCustom = ref(false);
+const rangeFrom = ref(`${selYear.value}-${pad(selMonth.value)}-01`);
+const rangeTo = ref('');
+const rangeDlg = ref(false);
+const rFrom = ref('');
+const rTo = ref('');
+function monthEndOf(y: number, m: number): string {
+  const next = new Date(y, m, 0); // m 是 1-12，new Date(y,m,0) = 当月最后一天
+  return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`;
+}
+rangeTo.value = monthEndOf(selYear.value, selMonth.value);
+const rangeYearLabel = computed(() => {
+  if (!rangeCustom.value) return `${selYear.value}年`;
+  const sy = Number(rangeFrom.value.slice(0, 4));
+  const ey = Number(rangeTo.value.slice(0, 4));
+  return sy === ey ? `${sy}年` : `${sy}-${ey}年`;
+});
+const rangeBigLabel = computed(() => {
+  if (!rangeCustom.value) return `${selMonth.value}月`;
+  const sm = Number(rangeFrom.value.slice(5, 7));
+  const sd = Number(rangeFrom.value.slice(8, 10));
+  const em = Number(rangeTo.value.slice(5, 7));
+  const ed = Number(rangeTo.value.slice(8, 10));
+  return `${sm}.${sd}-${em}.${ed}`;
+});
+function openRange() {
+  rFrom.value = rangeCustom.value ? rangeFrom.value : `${selYear.value}-${pad(selMonth.value)}-01`;
+  rTo.value = rangeCustom.value ? rangeTo.value : monthEndOf(selYear.value, selMonth.value);
+  rangeDlg.value = true;
+}
+function onRangeFrom(e: { detail: { value: string } }) {
+  const v = e.detail.value;
+  if (!v) return;
+  rFrom.value = v;
+  if (!rTo.value || rTo.value < v) rTo.value = v;
+}
+function onRangeTo(e: { detail: { value: string } }) {
+  const v = e.detail.value;
+  if (!v) return;
+  rTo.value = v;
+  if (!rFrom.value || rFrom.value > v) rFrom.value = v;
+}
+function scrollToListDate(prefix: string, rangeMode = false) {
+  const g = rangeMode
+      ? saleGroups.value.find((x) => x.date >= rFrom.value && x.date <= rTo.value)
+      : saleGroups.value.find((x) => x.date.startsWith(prefix));
+  if (g) {
+    monthJumpUntil = Date.now() + 600; // 程序化滚动期间忽略滚动联动
+    scrollTarget.value = '';
+    nextTick(() => { scrollTarget.value = `day-${g.date}`; });
   }
+}
+function pickQuickRange(offset: number) {
+  const now = new Date();
+  const d = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  selYear.value = y;
+  selMonth.value = m;
+  rangeCustom.value = false;
+  rangeDlg.value = false;
+  loadMonthly();
+  scrollToListDate(`${y}-${pad(m)}`);
+}
+function applyRange() {
+  const a = rFrom.value;
+  const b = rTo.value;
+  if (!a || !b) return;
+  rangeFrom.value = a <= b ? a : b;
+  rangeTo.value = a <= b ? b : a;
+  rangeCustom.value = true;
+  rangeDlg.value = false;
+  loadMonthly();
+  scrollToListDate('', true);
 }
 const clients = ref<Array<{ id: string; name: string; round_stage?: string; round_unit?: string }>>([]);
 const clientNames = ref<string[]>([]);
@@ -429,13 +511,11 @@ const saleGroups = computed<SaleGroup[]>(() => {
 });
 
 function monthRange(): { from: string; to: string } {
+  // 用户手选日期区间 → 按所选起止（几月几日到几月几日）；否则按所选整月
+  if (rangeCustom.value) return { from: rangeFrom.value, to: rangeTo.value };
   const y = selYear.value;
   const m = selMonth.value;
-  const from = `${y}-${pad(m)}-01`;
-  // 当月最后一天（下月 0 日）
-  const next = new Date(y, m, 0); // m 是 1-12，new Date(y,m,0) = 当月最后一天
-  const to = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`;
-  return { from, to };
+  return { from: `${y}-${pad(m)}-01`, to: monthEndOf(y, m) };
 }
 // 收款列表按搜索关键词过滤（店铺名/备注/收款方式——对齐 App _filteredPayments）
 const filteredPayments = computed(() => {
@@ -527,6 +607,7 @@ function syncMonthFromViewport() {
         if (r.top > -60 && r.top < 150 && (!best || r.top < best.top)) best = { top: r.top, date };
       }
       if (!best) return;
+      if (rangeCustom.value) return; // 手选日期区间时滚动不覆盖所选区间（点卡片可重选/切回本月）
       const y = Number(best.date.slice(0, 4));
       const m = Number(best.date.slice(5, 7));
       if (!y || !m) return;
@@ -561,15 +642,25 @@ async function load() {
   }
 }
 
-/// 所选月份统计卡（售出/收入/未回款/结余=毛利），月份切换只重算此处，列表保持全量
+/// 统计卡（售出/未回款/结余=毛利）：售出/结余按所选区间；未回款=当前累计欠款
+/// （全部历史出货−收款，取 /clients 当前欠款，与店铺卡/欠款看板/App 同口径——
+/// 不再用 summary 的"截止 end"历史欠款：已收清的旧月份滑动时也显示当前真实欠款）。
 async function loadMonthly() {
   try {
     const { from, to } = monthRange();
     const cq = filterClientId.value ? `&client_id=${filterClientId.value}` : '';
-    const sum = await request<Record<string, any>>(`/stats/summary?start=${from}&end=${to}${cq}`, 'GET').catch(() => null);
+    const [sum, cl] = await Promise.all([
+      request<Record<string, any>>(`/stats/summary?start=${from}&end=${to}${cq}`, 'GET').catch(() => null),
+      request<{ clients: Array<{ id: string; debt?: number }> }>('/clients', 'GET').catch(() => null),
+    ]);
     if (sum) {
       mSold.value = Number(sum.sales_total || 0);
-      mDebt.value = Number(sum.debt || 0);
+      if (cl) {
+        const list = cl.clients || [];
+        mDebt.value = filterClientId.value
+            ? Number(list.find((c) => c.id === filterClientId.value)?.debt || 0)
+            : list.reduce((s, c) => s + Number(c.debt || 0), 0);
+      }
       mBalance.value = Number(sum.gross_profit || 0);
     }
   } catch (e) {
@@ -977,6 +1068,9 @@ async function removePayment(p: Record<string, any>) {
 .value { color: var(--text-main); font-size: 28rpx; }
 .placeholder { color: var(--text-sub); }
 .btn-save { background: var(--primary); color: #fff; border-radius: 12rpx; font-size: 30rpx; }
+.date-pick { color: var(--text-main); }
+.range-quick { display: flex; gap: 16rpx; margin-bottom: 16rpx; }
+.range-chip { flex: 1; text-align: center; padding: 14rpx 0; border-radius: 12rpx; background: var(--input-bg); color: var(--primary); font-size: 26rpx; }
 .form-row { display: flex; gap: 16rpx; }
 .form-row.v { display: flex; flex-direction: column; gap: 8rpx; margin-bottom: 16rpx; }
 .f-col { flex: 1; min-width: 0; }

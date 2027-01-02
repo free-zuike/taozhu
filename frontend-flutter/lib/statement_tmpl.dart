@@ -222,13 +222,60 @@ double _roundVal(TemplateData d, double v) {
   return v;
 }
 
-/// 出货按日聚合（from 所在月 1..月末，无数据日=0）——({days: List<double>, total: double})
+/// 出货按日聚合：
+/// - 同月账期：from 所在月 1..月末（无数据日=0）——月历模板（标准/多栏）行为不变；
+/// - 跨月自定义账期：按 [from..to] 整段逐日展开（days/labels 一一对应实际日期），
+///   聚合整段数据——修复"自定义生成的数据只有单月（只算 from 所在月）"。
 /// 金额口径跟随 d.roundMode（逐步舍入 vs 原始金额，用户联动要求）
-({List<double> days, double total}) _dailyOf(TemplateData d) {
+({List<double> days, List<String> labels, double total, bool rangeMode}) _dailyOf(TemplateData d) {
   final y = int.tryParse(d.from.length >= 7 ? d.from.substring(0, 4) : '') ?? DateTime.now().year;
   final m = int.tryParse(d.from.length >= 7 ? d.from.substring(5, 7) : '') ?? DateTime.now().month;
+  final fromD = int.tryParse(d.from.length >= 10 ? d.from.substring(8, 10) : '') ?? 1;
+  final toY = int.tryParse(d.to.length >= 7 ? d.to.substring(0, 4) : '') ?? y;
+  final toM = int.tryParse(d.to.length >= 7 ? d.to.substring(5, 7) : '') ?? m;
+  final toD = int.tryParse(d.to.length >= 10 ? d.to.substring(8, 10) : '') ?? fromD;
+  if (y != toY || m != toM) {
+    // 跨月自定义账期：整段逐日
+    final start = DateTime.utc(y, m, fromD);
+    final end = DateTime.utc(toY, toM, toD);
+    final n = end.difference(start).inDays + 1;
+    if (n > 0 && n <= 3660) {
+      final idx = <String, int>{};
+      final labels = <String>[];
+      for (var i = 0; i < n; i++) {
+        final dt = DateTime.utc(start.year, start.month, start.day + i);
+        idx['${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}'] = i;
+        labels.add('${dt.year}.${dt.month}.${dt.day}');
+      }
+      final arr = List<double>.filled(n, 0);
+      double total = 0;
+      for (final s in d.sales) {
+        final orderDate = _date(s['happened_at']);
+        final items = ((s['items'] as List?) ?? const []).cast<Map<String, dynamic>>();
+        if (items.isEmpty) {
+          final i = idx[orderDate];
+          if (i == null) continue;
+          final v = _roundVal(d, _num(s['total'] ?? s['amount']));
+          arr[i] += v;
+          total += v;
+          continue;
+        }
+        for (final it in items) {
+          final id = '${it['happened_at'] ?? ''}';
+          final dd = id.length >= 10 ? id.substring(0, 10) : orderDate;
+          final i = idx[dd];
+          if (i == null) continue;
+          final v = _roundVal(d, _num(it['amount']));
+          arr[i] += v;
+          total += v;
+        }
+      }
+      return (days: arr, labels: labels, total: total, rangeMode: true);
+    }
+  }
   final daysInMonth = DateTime(y, m + 1, 0).day;
   final arr = List<double>.filled(daysInMonth, 0);
+  final labels = [for (var i = 1; i <= daysInMonth; i++) '$y.$m.$i'];
   double total = 0;
   for (final s in d.sales) {
     final orderDate = _date(s['happened_at']);
@@ -246,7 +293,7 @@ double _roundVal(TemplateData d, double v) {
       total += v;
     }
   }
-  return (days: arr, total: total);
+  return (days: arr, labels: labels, total: total, rangeMode: false);
 }
 
 String _fmtMoney(double v) => '${((v * 100).round() / 100).toStringAsFixed(2)}';
@@ -315,7 +362,12 @@ String _replaceVars(String text, TemplateData d) {
     for (var i = from; i <= to && i <= daily.days.length; i++) s += daily.days[i - 1];
     return _fmtMoneyU(s, d.displayUnit);
   };
-  var line = text
+  var line = text;
+  // 跨月自定义账期：标题「{月}月份账单」改为显示完整账期（单月行为不变）
+  if (daily.rangeMode) {
+    line = line.replaceAll('{月}月份账单', '${d.from} 至 ${d.to} 账单');
+  }
+  line = line
       .replaceAll('{店铺}', d.clientName)
       .replaceAll('{账期}', '${d.from} 至 ${d.to}')
       .replaceAll('{年}', '${fromY}')
@@ -591,7 +643,8 @@ void _pruneTailEmptyCols(List<List<GridCell>> rows, {required Set<int> dayRowIdx
 }
 
 /// 正文行渲染（含 {明细}/{旬段表} 特殊块）
-String _replaceContentLine(String raw, TemplateData d, ({List<double> days, double total}) day) {
+String _replaceContentLine(String raw, TemplateData d,
+    ({List<double> days, List<String> labels, double total, bool rangeMode}) day) {
   var line = _replaceVars(raw, d);
   if (line.contains('{明细}')) {
     final items = _detailLines(d);
@@ -604,7 +657,7 @@ String _replaceContentLine(String raw, TemplateData d, ({List<double> days, doub
     for (var i = 0; i < day.days.length; i++) {
       total += day.days[i];
       if (day.days[i] != 0 || parts.isEmpty) {
-        parts.add('${i + 1}日 ${_fmtMoney(day.days[i])}');
+        parts.add('${day.rangeMode ? day.labels[i] : '${i + 1}日'} ${_fmtMoney(day.days[i])}');
       }
     }
     parts.add('总计 ${_fmtMoney(total)}');
@@ -618,15 +671,15 @@ String _replaceContentLine(String raw, TemplateData d, ({List<double> days, doub
 /// [withTitle] 是否自带标题行——{月账单} 位于模板首行时自带「店铺 x月份账单」；
 /// 模板已在 {月账单} 上方放了标题行（对账单头）时不重复，由模板行提供标题。
 List<List<GridCell>> _multiColBill(TemplateData d, {int perCol = 10, bool withTitle = true}) {
-  final daily = _dailyOf(d).days;
+  final info = _dailyOf(d);
+  final daily = info.days;
   final n = daily.length;
-  final cols = (n + perCol - 1) ~/ perCol;
-  final y = int.tryParse(d.from.length >= 4 ? d.from.substring(0, 4) : '') ?? DateTime.now().year;
+  final cols = n == 0 ? 1 : (n + perCol - 1) ~/ perCol;
   final m = int.tryParse(d.from.length >= 7 ? d.from.substring(5, 7) : '') ?? DateTime.now().month;
   final rows = <List<GridCell>>[
     if (withTitle)
-      // 标题（店铺 + N月份账单，居中加粗）
-      [GridCell('${d.clientName}${m}月份账单', 'center', true)],
+      // 标题（店铺 + N月份账单；跨月自定义账期显示完整区间，居中加粗）
+      [GridCell(info.rangeMode ? '${d.clientName} ${d.from} 至 ${d.to} 账单' : '${d.clientName}${m}月份账单', 'center', true)],
     // 表头：每栏「日期 营业额」加粗**无底色**（用户"日期营业额那行文字不要底部颜色"——标准与多栏一致）
     [
       for (var cc = 0; cc < cols; cc++) ...[
@@ -640,7 +693,7 @@ List<List<GridCell>> _multiColBill(TemplateData d, {int perCol = 10, bool withTi
     for (var cc = 0; cc < cols; cc++) {
       final day = cc * perCol + r + 1;
       if (day <= n) {
-        line.add(GridCell('$y.$m.$day', 'center'));
+        line.add(GridCell(info.labels[day - 1], 'center'));
         line.add(GridCell(_numU(daily[day - 1], d.displayUnit), 'center'));
       } else {
         line.add(GridCell('', 'center'));
@@ -671,6 +724,127 @@ List<List<GridCell>> _multiColBill(TemplateData d, {int perCol = 10, bool withTi
   return rows;
 }
 
+/// 跨月自定义账期的网格日行重排：月历模板固定 1..31 日（单月语义），跨月时按
+/// 账期实际日期逐日重生成日行（单栏逐日=每天一行；多栏=保持模板列数、行数按天数扩展），
+/// 并同步重映射后续行 =sum(...) 引用坐标（合计/小计/总计公式仍覆盖整段数据）。
+/// 返回 null 表示该模板不适合重排（无日行/非连续/无日期-金额槽位）→ 走原渲染。
+List<List<GridCell>>? _rangeDayGridRows(
+  XlsCfg cfg,
+  TemplateData d,
+  ({List<double> days, List<String> labels, double total, bool rangeMode}) daily,
+  RegExp dayVarRe,
+) {
+  final idxs = <int>[];
+  for (var ri = 0; ri < cfg.grid.length; ri++) {
+    if (cfg.grid[ri].any((c) => dayVarRe.hasMatch(c.text))) idxs.add(ri);
+  }
+  if (idxs.isEmpty) return null;
+  final firstIdx = idxs.first;
+  final lastIdx = idxs.last;
+  if (idxs.length != lastIdx - firstIdx + 1) return null; // 仅处理连续日行块
+  final pattern = cfg.grid[firstIdx];
+  final dateRe = RegExp(r'\{月\}月\d{1,2}日');
+  final valRe = RegExp(r'\{\d{1,2}日销售额\}|\{\d{1,2}日\}');
+  final dateIdx = <int>[];
+  final valIdx = <int>[];
+  for (var i = 0; i < pattern.length; i++) {
+    if (dateRe.hasMatch(pattern[i].text)) {
+      dateIdx.add(i);
+    } else if (valRe.hasMatch(pattern[i].text)) {
+      valIdx.add(i);
+    }
+  }
+  final slots = dateIdx.length < valIdx.length ? dateIdx.length : valIdx.length;
+  if (slots == 0) return null;
+  final n = daily.days.length;
+  if (n == 0) return null;
+  GridCell copyCell(GridCell s, String text) => GridCell(
+      text, s.align, s.bold, s.bg, s.rowSpan, s.colSpan,
+      s.borderTop, s.borderRight, s.borderBottom, s.borderLeft);
+  List<GridCell> genRow(List<int> slotDayIdx) {
+    final row = <GridCell>[];
+    for (var i = 0; i < pattern.length; i++) {
+      final s = pattern[i];
+      final di = dateIdx.indexOf(i);
+      if (di >= 0 && di < slots) {
+        final k = slotDayIdx[di];
+        row.add(copyCell(s, k >= 0 && k < n ? daily.labels[k] : ''));
+        continue;
+      }
+      final vi = valIdx.indexOf(i);
+      if (vi >= 0 && vi < slots) {
+        final k = slotDayIdx[vi];
+        row.add(copyCell(s, k >= 0 && k < n ? _fmtMoneyU(daily.days[k], d.displayUnit) : ''));
+        continue;
+      }
+      row.add(copyCell(s, s.text.replaceAll(dateRe, '').replaceAll(valRe, '')));
+    }
+    return row;
+  }
+  final dayRows = <List<GridCell>>[];
+  if (slots == 1) {
+    // 单栏逐日：一天一行（行数 = 账期天数；模板 31 行不够时自动扩展）
+    for (var i = 0; i < n; i++) {
+      dayRows.add(genRow([i]));
+    }
+  } else {
+    // 多栏（列=槽位数，列优先铺排）：行数 = ceil(天数/槽位数)，列数与模板一致（公式列引用不变）
+    final perCol = (n + slots - 1) ~/ slots;
+    for (var r = 0; r < perCol; r++) {
+      dayRows.add(genRow([for (var cc = 0; cc < slots; cc++) cc * perCol + r]));
+    }
+  }
+  final oldCount = lastIdx - firstIdx + 1;
+  final newCount = dayRows.length;
+  final oldFirstExcel = firstIdx + 1;
+  final oldLastExcel = lastIdx + 1;
+  final delta = newCount - oldCount;
+  // 公式坐标重映射（把引用旧日行区间的行号映射到新日行区间；之后的引用整体平移）
+  String remapFormula(String t) {
+    if (!t.trimLeft().startsWith('=')) return t;
+    return t.replaceAllMapped(RegExp(r'([A-Za-z]+)(\d+)'), (m) {
+      final col = m.group(1)!;
+      final r = int.parse(m.group(2)!);
+      int nr = r;
+      if (r >= oldFirstExcel && r <= oldLastExcel) {
+        if (oldCount > 1 && newCount > 1) {
+          final ratio = (r - oldFirstExcel) / (oldCount - 1);
+          nr = oldFirstExcel + (ratio * (newCount - 1)).round();
+        } else {
+          nr = oldFirstExcel;
+        }
+      } else if (r > oldLastExcel) {
+        nr = r + delta;
+      }
+      return '$col$nr';
+    });
+  }
+  final out = <List<GridCell>>[];
+  for (var ri = 0; ri < cfg.grid.length; ri++) {
+    if (ri == firstIdx) {
+      out.addAll(dayRows);
+      continue;
+    }
+    if (ri > firstIdx && ri <= lastIdx) continue; // 旧日行模板被生成行替换
+    final row = cfg.grid[ri];
+    if (row.any((c) => c.text.contains('{月账单}'))) {
+      final onlyRow = cfg.grid.length <= 1;
+      out.addAll(_multiColBill(d, withTitle: onlyRow));
+      continue;
+    }
+    out.add([
+      for (var cc = 0; cc < row.length; cc++)
+        GridCell(
+          _replaceVars(remapFormula(row[cc].text), d),
+          cc < cfg.colAligns.length && cfg.colAligns[cc].isNotEmpty ? cfg.colAligns[cc] : row[cc].align,
+          row[cc].bold, row[cc].bg, row[cc].rowSpan, row[cc].colSpan,
+          row[cc].borderTop, row[cc].borderRight, row[cc].borderBottom, row[cc].borderLeft,
+        ),
+    ]);
+  }
+  return out;
+}
+
 List<List<GridCell>> _renderGrid(XlsCfg cfg, TemplateData d, {bool evalSum = true}) {
   final out = <List<GridCell>>[];
   final daily = _dailyOf(d);
@@ -678,6 +852,14 @@ List<List<GridCell>> _renderGrid(XlsCfg cfg, TemplateData d, {bool evalSum = tru
   final dayRowIdx = <int>{};
   final dayVarRe = RegExp(r'\{\d{1,2}日销售额\}|\{月\}月\d{1,2}日');
   final hasMonthBill = cfg.grid.any((r) => r.any((c) => c.text.contains('{月账单}')));
+  // 跨月自定义账期（且非 {月账单} 宏模板）：日行按账期实际日期重排（整段数据都算进去）
+  if (daily.rangeMode && !hasMonthBill) {
+    final rangeRows = _rangeDayGridRows(cfg, d, daily, dayVarRe);
+    if (rangeRows != null) {
+      if (evalSum) _evalFormulas(rangeRows, d.displayUnit);
+      return [for (final r in rangeRows) if (r.any((c) => c.text.trim().isNotEmpty)) r];
+    }
+  }
   final maxDay = daily.days.length;
   String trimDay(String text) {
     // 销售额格：{N日销售额} → 超天数清空
@@ -757,7 +939,9 @@ List<List<GridCell>> _renderComps(XlsCfg cfg, TemplateData d) {
         for (var i = 0; i < daily.days.length; i++) {
           final v = daily.days[i];
           total += v;
-          rows.add([GridCell('${i + 1}日', 'left'), GridCell(_fmtMoneyU(v, d.displayUnit), 'center')]);
+          // 跨月自定义账期显示实际日期，单月保持 1日..31日
+          final label = daily.rangeMode ? daily.labels[i] : '${i + 1}日';
+          rows.add([GridCell(label, 'left'), GridCell(_fmtMoneyU(v, d.displayUnit), 'center')]);
         }
         rows.add([GridCell('总计', 'center'), GridCell(_fmtMoneyU(total, d.displayUnit), 'center')]);
         break;

@@ -125,6 +125,9 @@ class SyncService {
       await p.remove(_lastSyncKey);
     } catch (_) {}
     _lastSyncFailed = false;
+    // 换账号/重新登录时清掉上一账号遗留的自动同步退避：否则登录后 BottomShell 的自动同步
+    // 被静默跳过（无日志、也不拉数据），用户只能手动进同步面板检查/下拉
+    _syncBackoffUntil = null;
     _status = 'idle';
   }
 
@@ -894,6 +897,7 @@ class SyncService {
       // /attachments/in-use 全量覆盖，也不需要删除墓碑。
       // 旧版服务端没有该字段（null）→ 保留本地旧引用表不动。
       final rawAttach = d['attachments'];
+      var attachCount = 0;
       if (rawAttach is List) {
         final attachRows = <Map<String, dynamic>>[];
         final attachIds = <String>{};
@@ -939,6 +943,7 @@ class SyncService {
             }
           }
         } catch (_) {}
+        attachCount = attachRows.length;
         await LocalDb.putAll('attachment_refs', attachRows);
       }
       // 合并回写：本地未推送的 upsert（服务器没有/旧值）以本地版本覆盖，离线录入不丢
@@ -954,9 +959,26 @@ class SyncService {
       // 在用附件本地副本补齐已统一在 sync() 编排末尾执行（全量/增量同一入口）
       // 全量同步数量含全部实体（含行级商品记录与库存）——与同步面板各 store 合计口径一致，
       // 此前漏 sale_items/purchase_items/stocks 导致"同步日志拉取 N 条"与面板数字对不上
-      return clients.length + items.length + categories.length + accounts.length + priceGroups.length +
+      final total = clients.length + items.length + categories.length + accounts.length + priceGroups.length +
           sales.length + purchases.length + payments.length +
           saleItemRows.length + purchaseItemRows.length + stockRows.length + lossRows.length + adjRows.length;
+      // 全量同步成功日志：新设备/换账号（新老板）登录的自动拉取也要有明确日志可查
+      //（此前只在 sync() 末尾记一句聚合日志；若自动同步被退避/并发跳过则完全无日志）
+      final detail = <String>[
+        if (clients.isNotEmpty) '店铺 ${clients.length}',
+        if (items.isNotEmpty) '商品 ${items.length}',
+        if (categories.isNotEmpty) '分类 ${categories.length}',
+        if (accounts.isNotEmpty) '收款账户 ${accounts.length}',
+        if (sales.isNotEmpty) '出货单 ${sales.length}',
+        if (saleItemRows.isNotEmpty) '出货明细 ${saleItemRows.length}',
+        if (purchases.isNotEmpty) '进货单 ${purchases.length}',
+        if (purchaseItemRows.isNotEmpty) '进货明细 ${purchaseItemRows.length}',
+        if (payments.isNotEmpty) '收款 ${payments.length}',
+        if (stockRows.isNotEmpty) '库存 ${stockRows.length}',
+        if (attachCount > 0) '附件引用 $attachCount',
+      ].join('、');
+      appLog('sync', '全量同步完成：拉取 $total 条${detail.isEmpty ? '（服务器暂无数据）' : '（$detail）'}', level: 'info');
+      return total;
     } catch (e) {
       _lastSyncFailed = true;
       final msg = _friendlyError(e);
@@ -1561,9 +1583,13 @@ class SyncService {
   /// 编排对齐参考 sync()：①先上传待传附件（引用先写云端，push 单据时服务端才能带上附件）
   /// ②push 本地变更（LWW 先落服务端，避免 pull 把旧值覆盖本地排队编辑的镜像）
   /// ③全量/增量拉取 ④下载在用附件本地副本 ⑤资料同步。
-  static Future<void> sync({bool manual = false}) async {
+  static Future<void> sync({bool manual = false, String reason = 'auto'}) async {
     if (kIsWeb) return;
     if (_syncRunning) return; // 互斥：防止重叠 sync 并发跑重活导致 UI 卡死/闪退
+    // reason='enter'：登录成功/冷启动进入系统时 BottomShell 触发的自动同步——
+    // 无论拉取/推送/上传是否为 0 都要在日志留一条结果（全部账号生效），
+    // 便于用户直接确认"登录后是否已同步、拉了多少"，不必进同步面板核对
+    final isEnter = reason == 'enter';
     // 退避：服务端不可用(额度耗尽/503/超时/断网)时暂停自动同步，避免疯狂重推烧穿 D1
     // 仅拦自动触发；用户手动点同步(manual=true)可绕过，便于 D1 恢复后主动重试
     if (!manual && _syncBackoffUntil != null && DateTime.now().isBefore(_syncBackoffUntil!)) {
@@ -1606,9 +1632,12 @@ class SyncService {
       // 推送 0 条时标注原因（队列空 = 离线录入已由自动同步推送；避免误读为"没推送"）
       final pendingNow = await LocalDb.getPendingChanges();
       // 仅实际有动作才记（拉/推/传附件任一 >0）——全 0 的例行同步（WS 通知/回前台触发）静默，
-      // 否则"同步完成：拉取0条、推送0条"每次同步都刷屏（用户日志页大部分都是这条）
+      // 否则"同步完成：拉取0条、推送0条"每次同步都刷屏（用户日志页大部分都是这条）。
+      // 例外：登录/进入系统触发的自动同步（isEnter）无论是否 0 条都留一条日志（全部账号可查）
       if (pulled > 0 || pushed > 0 || uploadedAttach > 0) {
-        appLog('sync', '同步完成：拉取 $pulled 条、推送 $pushed 条、上传附件 $uploadedAttach 张${pushed == 0 && pendingNow.isEmpty ? '（无待推变更，此前已推送）' : ''}', level: 'info');
+        appLog('sync', '${isEnter ? '登录后自动同步' : '同步'}完成：拉取 $pulled 条、推送 $pushed 条、上传附件 $uploadedAttach 张${pushed == 0 && pendingNow.isEmpty ? '（无待推变更，此前已推送）' : ''}', level: 'info');
+      } else if (isEnter) {
+        appLog('sync', '登录后自动同步完成：本地已是最新（拉取 0 条、推送 0 条、上传附件 0 张）', level: 'info');
       }
       // ④ 在用附件本地副本补齐（附件不走同步流；本地副本被清理后离线不可见——违背本地优先）：
       // **await 等待附件下载完，同步中的动画/状态行才消失**（完全同步之后再消失）；

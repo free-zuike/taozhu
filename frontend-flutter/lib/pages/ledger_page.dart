@@ -19,7 +19,6 @@ import '../utils/download.dart';
 import '../widgets/date_field.dart';
 import '../widgets/center_sheet.dart';
 import '../widgets/number_pad_field.dart';
-import '../widgets/year_month_picker.dart';
 import 'router.dart';
 import 'attachment_viewer.dart';
 import 'sale_page.dart';
@@ -62,12 +61,14 @@ class _LedgerPageState extends State<LedgerPage> {
   double _mIncome = 0; // 收入 = 收款（实收，未收为 0）
   double _mSold = 0; // 售出 = 出货（当前店铺）
   double _mGross = 0; // 毛利 = 售出 − 成本（当前店铺）
-  double _mDebt = 0; // 未回款 = 应收欠款（截止 end 累计出货 − 累计收款）
+  double _mDebt = 0; // 未回款 = 当前累计欠款（全部出货 − 全部收款，与店铺卡/欠款看板/统计页同口径，不随区间变化）
   String _mUnit = 'fen'; // 未回款显示精度：当前店铺抹零精度（yuan/jiao/fen）；全部店铺=fen
   double _mBalance = 0; // 结余 = 毛利（售出 − 成本，不含进货）
   bool _mLoaded = false; // 月度结余是否已加载（未加载显示占位符，不闪 0）
-  int _selYear = DateTime.now().year; // 月度结余所选年份（头部月份切换）
-  int _selMonth = DateTime.now().month; // 所选月份
+  // 统计卡日期区间（默认本月整月；点击卡片左上方可选 起-止 日期区间：几月几日到几月几日）
+  DateTime _statStart = DateTime(DateTime.now().year, DateTime.now().month, 1);
+  DateTime _statEnd = DateTime(DateTime.now().year, DateTime.now().month + 1, 0);
+  bool _statCustom = false; // true=用户手选区间（列表滚动不再覆盖所选区间）
   /// 日期头 GlobalKey：月份选择器跳转定位 + 滚动联动（取视口内最顶部日期头）
   final Map<String, GlobalKey> _dateHeaderKeys = {};
   /// 列表日期分组（降序）：ListView 懒挂载，远处日期头没有 context，
@@ -120,68 +121,73 @@ class _LedgerPageState extends State<LedgerPage> {
     });
   }
 
-  /// 加载所选月份的月度结余：
-  /// 售出=当前店铺出货、收入=收款（当前店铺）、毛利=售出−成本（当前店铺）、
-  /// 未回款=应收欠款（截止 end 累计出货−累计收款）、结余=毛利（不含进货——进货为全局支出，进货页可见）。
-  /// 店员无统计权限跳过；离线保留上次值。原生本地聚合秒开（本地优先：统计用本地镜像，网络只由同步刷新）；
-  /// Web 无本地库 → 直连服务器同口径接口。
+  /// 加载统计卡的区间结余：
+  /// 售出=区间内出货、收款=区间内收款、毛利=区间内售出−成本、结余=毛利（不含进货——进货为全局支出）；
+  /// 未回款=**当前累计欠款**（全部历史出货按各店抹零配置 − 全部收款逐笔舍入，与店铺卡片/欠款看板/
+  /// 统计页按店卡片同口径）。此前按"截止 end"算历史欠款：第二个月收款结清后，滑到第一个月仍显示
+  /// 欠 100（已收掉的旧欠款）→ 现在任何月份/区间都显示当前真实欠款。
+  /// 区间默认本月整月，可通过日期区间选择器改为任意 起-止 日期（几月几日到几月几日）。
+  /// 店员无统计权限跳过；离线保留上次值。原生本地聚合秒开；Web 直连服务器同口径接口。
   Future<void> _loadMonthly() async {
     if (_isStaff) return;
-    final y = _selYear;
-    final m = _selMonth;
-    final start = _fmtDate(DateTime(y, m, 1));
-    final end = _fmtDate(DateTime(y, m + 1, 0));
+    final start = _fmtDate(_statStart);
+    final end = _fmtDate(_statEnd);
     final selId = _clientId == null || _clientId!.isEmpty ? null : _clientId;
     try {
       double sold = 0, paid = 0, gross = 0, debt = 0;
       if (kIsWeb) {
         final cq = selId != null ? '&client_id=$selId' : '';
-        final d = await Api.instance
-            .get('/stats/summary?start=$start&end=$end$cq')
-            .timeout(const Duration(seconds: 8));
+        final results = await Future.wait([
+          Api.instance.get('/stats/summary?start=$start&end=$end$cq').timeout(const Duration(seconds: 8)),
+          Api.instance.get('/clients').timeout(const Duration(seconds: 8)),
+        ]);
+        final d = results[0];
         sold = (d['sales_total'] as num?)?.toDouble() ?? 0;
         paid = (d['paid_total'] as num?)?.toDouble() ?? 0;
         gross = (d['gross_profit'] as num?)?.toDouble() ?? 0;
-        debt = (d['debt'] as num?)?.toDouble() ?? 0;
+        // 未回款=当前累计欠款：/stats/summary 的 debt 是"截止 end"的历史欠款，改取 /clients 的当前欠款
+        final list = ((results[1]['clients'] as List?) ?? []).cast<Map<String, dynamic>>();
+        debt = selId != null
+            ? (list
+                    .where((c) => '${c['id']}' == selId)
+                    .map((c) => (c['debt'] as num?)?.toDouble() ?? 0)
+                    .firstOrNull ??
+                0)
+            : list.fold<double>(0, (s, c) => s + ((c['debt'] as num?)?.toDouble() ?? 0));
       } else {
         // 本地聚合前先与服务器核对舍入配置（服务器改过 digits 时本地旧缓存会算错：
         // 三间 10 月=逐笔 1 位累加 290.9 vs 2 位 291.0 实证）；失败静默保留本地值（离线兜底）
         await Money.refresh();
-        // 本地聚合（去单据化行级主记录）：出货额/毛利/收款按区间+店铺；欠款=截止 end 累计出货−收款
+        // 本地聚合（去单据化行级主记录）：出货额/毛利/收款按区间+店铺；未回款=当前累计欠款
         final rows = await LocalDb.getAll('sale_items');
         final pays = await LocalDb.getAll('payments');
-        final inRange = (String? h) => h != null && h.isNotEmpty && h.compareTo(start) >= 0 && h.compareTo(end) <= 0;
-        final isSel = (String? cid) => selId == null || cid == '$selId';
+        String dayOf(Object? v) {
+          final h = '${v ?? ''}';
+          return h.length >= 10 ? h.substring(0, 10) : h;
+        }
+        final inRange = (String h) => h.isNotEmpty && h.compareTo(start) >= 0 && h.compareTo(end) <= 0;
+        final isSel = (String cid) => selId == null || cid == '$selId';
         for (final r in rows) {
-          final h = '${r['happened_at'] ?? ''}';
-          if (!isSel('${r['client_id'] ?? ''}')) continue;
-          final amt = (r['amount'] as num?)?.toDouble() ?? 0;
-          if (inRange(h)) {
-            // 每笔先舍入再累加（与单笔显示一致）
-            sold += Money.round(amt);
-            final qty = (r['quantity'] as num?)?.toDouble() ?? 0;
-            gross += Money.round((((r['sale_price'] as num?)?.toDouble() ?? 0) -
-                    ((r['cost_price'] as num?)?.toDouble() ?? 0)) *
-                qty);
-          }
+          final h = dayOf(r['happened_at']);
+          if (!isSel('${r['client_id'] ?? ''}') || !inRange(h)) continue;
+          // 每笔先舍入再累加（与单笔显示一致）
+          sold += Money.round((r['amount'] as num?)?.toDouble() ?? 0);
+          final qty = (r['quantity'] as num?)?.toDouble() ?? 0;
+          gross += Money.round((((r['sale_price'] as num?)?.toDouble() ?? 0) -
+                  ((r['cost_price'] as num?)?.toDouble() ?? 0)) *
+              qty);
         }
         for (final p in pays) {
           if (!isSel('${p['client_id'] ?? ''}')) continue;
-          final amount = (p['amount'] as num?)?.toDouble() ?? 0;
-          final waived = (p['waived'] as num?)?.toDouble() ?? 0;
-          final h = '${p['happened_at'] ?? ''}';
-          if (inRange(h)) paid += Money.round(amount + waived);
+          final h = dayOf(p['happened_at']);
+          if (!inRange(h)) continue;
+          paid += Money.round(((p['amount'] as num?)?.toDouble() ?? 0) + ((p['waived'] as num?)?.toDouble() ?? 0));
         }
-        // 未回款 = 截止 end 累计出货（按各店抹零配置分组向下取整，与服务端 /stats/summary 口径一致）
-        //         − 截止 end 累计收款（逐笔先舍入再累加；实收无抹零）
-        final debtRows = rows.where((r) {
-          final h = '${r['happened_at'] ?? ''}';
-          return isSel('${r['client_id'] ?? ''}') && h.isNotEmpty && h.compareTo(end) <= 0;
-        }).toList();
-        final paidDebt = pays.where((p) {
-          final h = '${p['happened_at'] ?? ''}';
-          return isSel('${p['client_id'] ?? ''}') && h.isNotEmpty && h.compareTo(end) <= 0;
-        }).fold(0.0, (s, p) => s + Money.round(((p['amount'] as num?)?.toDouble() ?? 0) + ((p['waived'] as num?)?.toDouble() ?? 0)));
+        // 未回款 = 当前累计欠款（全部历史出货按各店抹零配置分组 − 全部收款逐笔舍入；不按区间/end 截断）
+        final debtRows = rows.where((r) => isSel('${r['client_id'] ?? ''}')).toList();
+        final paidDebt = pays
+            .where((p) => isSel('${p['client_id'] ?? ''}'))
+            .fold(0.0, (s, p) => s + Money.round(((p['amount'] as num?)?.toDouble() ?? 0) + ((p['waived'] as num?)?.toDouble() ?? 0)));
         if (selId != null) {
           // 单店视图：按该店自身抹零配置
           final me = await LocalDb.getOne('clients', selId);
@@ -216,28 +222,93 @@ class _LedgerPageState extends State<LedgerPage> {
     }
   }
 
-  /// 月份选择弹层（点标题切换年月：只选年月，无需选日）
-  Future<void> _pickMonth() async {
-    final picked = await showYearMonthPicker(
-      context,
-      year: _selYear,
-      month: _selMonth,
+  /// 日期区间选择弹层：统计卡支持选「几月几日 到 几月几日」（默认本月整月）。
+  /// 快捷按钮：本月 / 上月（恢复"列表滚动联动月份"）；手选起止日期=自定义区间
+  ///（自定义区间下滚动列表不再覆盖所选区间，点卡片可重选或切回本月/上月）。
+  Future<void> _pickStatRange() async {
+    final startCtrl = TextEditingController(text: _fmtDate(_statStart));
+    final endCtrl = TextEditingController(text: _fmtDate(_statEnd));
+    final res = await showDialog<({DateTime start, DateTime end, bool custom})>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('选择统计日期区间'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Wrap(spacing: 8, runSpacing: 4, children: [
+                OutlinedButton(
+                  onPressed: () {
+                    final now = DateTime.now();
+                    Navigator.pop(ctx, (
+                      start: DateTime(now.year, now.month, 1),
+                      end: DateTime(now.year, now.month + 1, 0),
+                      custom: false,
+                    ));
+                  },
+                  child: const Text('本月'),
+                ),
+                OutlinedButton(
+                  onPressed: () {
+                    final now = DateTime.now();
+                    final d = DateTime(now.year, now.month - 1, 1);
+                    Navigator.pop(ctx, (
+                      start: d,
+                      end: DateTime(d.year, d.month + 1, 0),
+                      custom: false,
+                    ));
+                  },
+                  child: const Text('上月'),
+                ),
+              ]),
+              const SizedBox(height: 10),
+              DateField(controller: startCtrl, label: '开始日期'),
+              const SizedBox(height: 8),
+              DateField(controller: endCtrl, label: '结束日期'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () {
+              final a = DateTime.tryParse(startCtrl.text.trim());
+              final b = DateTime.tryParse(endCtrl.text.trim());
+              if (a == null || b == null) {
+                toast(ctx, '日期格式：YYYY-MM-DD');
+                return;
+              }
+              Navigator.pop(ctx, (
+                start: a.isAfter(b) ? b : a,
+                end: a.isAfter(b) ? a : b,
+                custom: true,
+              ));
+            },
+            child: const Text('确定'),
+          ),
+        ],
+      ),
     );
-    if (picked == null) return;
+    if (res == null || !mounted) return;
     setState(() {
-      _selYear = picked.year;
-      _selMonth = picked.month;
+      _statStart = res.start;
+      _statEnd = res.end;
+      _statCustom = res.custom;
     });
-    _loadMonthly(); // 月度结余卡数据跟随选中月份
-    _jumpToMonth(picked.year, picked.month);
+    _loadMonthly();
+    // 列表滚到区间内第一条记录（无记录则不动）
+    final s = _fmtDate(res.start);
+    final e = _fmtDate(res.end);
+    final hit = _groupDates.where((d) => d.compareTo(s) >= 0 && d.compareTo(e) <= 0).firstOrNull;
+    if (hit != null) _jumpToDatePrefix(hit);
   }
 
-  /// 选中月份后让列表滚到该月第一条。
+  /// 选中日期（或月份前缀）后让列表滚到该日期第一条。
   /// ListView 懒挂载 → 远处日期头没有 context，`ensureVisible` 直接找不到；
   /// 因此先按"日期组索引比例"估算滚动位置，再根据已挂载的最近日期头修正（最多 4 轮），
   /// 最后 ensureVisible 精确对齐。此前直接 ensureVisible，选远月份时列表纹丝不动（用户反馈）。
-  void _jumpToMonth(int year, int month) {
-    final prefix = '${year.toString().padLeft(4, '0')}-${month.toString().padLeft(2, '0')}';
+  void _jumpToDatePrefix(String prefix) {
     final token = ++_monthJumpToken;
     _monthJumping = true;
     WidgetsBinding.instance.addPostFrameCallback((_) => _jumpStep(prefix, token, 0));
@@ -321,6 +392,7 @@ class _LedgerPageState extends State<LedgerPage> {
 
   void _syncMonthFromViewport() {
     if (_monthJumping) return; // 月份跳转途经的中间日期头不参与联动
+    if (_statCustom) return; // 用户手选了日期区间：滚动列表不覆盖所选区间（点卡片可重选/切回本月）
     double? bestTop;
     String? bestDate;
     for (final e in _dateHeaderKeys.entries) {
@@ -338,9 +410,9 @@ class _LedgerPageState extends State<LedgerPage> {
     final y = int.tryParse(bestDate.substring(0, 4));
     final m = int.tryParse(bestDate.substring(5, 7));
     if (y == null || m == null) return;
-    if (y != _selYear || m != _selMonth) {
-      _selYear = y;
-      _selMonth = m;
+    if (y != _statStart.year || m != _statStart.month || _statEnd.day != DateTime(y, m + 1, 0).day) {
+      _statStart = DateTime(y, m, 1);
+      _statEnd = DateTime(y, m + 1, 0);
       _loadMonthly();
     }
   }
@@ -348,12 +420,9 @@ class _LedgerPageState extends State<LedgerPage> {
   static String _fmtDate(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
-  /// 时间范围 → (起始, 结束)：仅顶部统计卡用（月度结余/毛利/未回款按所选月份）；
+  /// 时间范围 → (起始, 结束)：仅顶部统计卡用（区间结余/毛利按所选起止日期）；
   /// 列表始终显示全部数据（对齐参考实现在同一页看所有交易，用户"切换了月份其他月份都不见了"反馈）
-  (String, String)? _rangeDates() {
-    return (_fmtDate(DateTime(_selYear, _selMonth, 1)),
-        _fmtDate(DateTime(_selYear, _selMonth + 1, 0)));
-  }
+  (String, String)? _rangeDates() => (_fmtDate(_statStart), _fmtDate(_statEnd));
 
   String _dateQuery() => ''; // （进货独立 tab，本页不再使用）
 
@@ -723,15 +792,16 @@ class _LedgerPageState extends State<LedgerPage> {
     return rows.where((x) => '${x['client_id']}' == clientId).toList();
   }
 
-  /// 月度结余卡（四列 + 月份切换）：
-  /// 售出=出货（当前店铺）/ 收入=收款（当前店铺）/ 未回款=应收欠款（当前店铺）/ 结余=毛利（售出−成本，不含进货——进货为全局支出、进货页可见）。
-  /// 头部月份可直接切换（← 年月 →）；网络值优先，本地兜底按所选月份+当前店铺算售出/收款。
+  /// 统计卡（三列 + 点击切换日期区间）：
+  /// 售出=区间内出货（当前店铺）/ 未回款=当前累计欠款（全部历史，当前店铺）/ 结余=毛利（区间售出−成本）。
+  /// 左侧日期区间支持选任意「几月几日 到 几月几日」（默认本月整月）；滚动列表联动月份仅在未手选区间时生效。
+  /// 网络值优先，本地兜底按所选区间+当前店铺算售出/毛利/欠款。
   Widget _monthlyCard(TaozhuColors c) {
-    // 本地快照（所选月份，当前店铺）：明细日期空→单据日期
-    final y = _selYear;
-    final m = _selMonth;
-    final monthStart = _fmtDate(DateTime(y, m, 1));
-    final monthEnd = _fmtDate(DateTime(y, m + 1, 0));
+    // 本地快照（所选日期区间，当前店铺）：明细日期空→单据日期
+    final rangeStart = _statStart;
+    final rangeEnd = _statEnd;
+    final monthStart = _fmtDate(rangeStart);
+    final monthEnd = _fmtDate(rangeEnd);
     bool inMonth(String d) => d.isNotEmpty && d.compareTo(monthStart) >= 0 && d.compareTo(monthEnd) <= 0;
     double localSold = 0; // 售出=出货（每笔先舍入再累加，与单笔显示一致）
     for (final s in _sales) {
@@ -745,14 +815,6 @@ class _LedgerPageState extends State<LedgerPage> {
         // 每笔先舍入再累加（与单笔显示一致）
         localSold += Money.round((it['amount'] as num?)?.toDouble() ?? 0);
       }
-    }
-    double localPaid = 0; // 收入=收款（每笔先舍入再累加，与单笔显示一致）
-    for (final p in _payments) {
-      if (_clientId != null && '${p['client_id']}' != _clientId) continue;
-      final d = _date('${p['happened_at'] ?? ''}');
-      if (!inMonth(d)) continue;
-      // 每笔先舍入再累加（与单笔显示一致）
-      localPaid += Money.round(((p['amount'] as num?)?.toDouble() ?? 0) + ((p['waived'] as num?)?.toDouble() ?? 0));
     }
     // 本地毛利兜底：售出 − 成本（明细行 sale_price/cost_price）
     double localGross = 0;
@@ -772,8 +834,35 @@ class _LedgerPageState extends State<LedgerPage> {
     // 网络值（精确，含其他设备写入）优先；未加载时本地快照兜底
     final sold = _mLoaded ? _mSold : localSold;
     final gross = _mLoaded ? _mGross : localGross;
-    final debt = _mLoaded ? _mDebt : (localSold - localPaid); // 未回款=应收欠款（每笔先舍入再累加：与单笔显示/对账口径一致——427.8 正确，勿原始 SUM 尾数吞并）
+    // 未回款=当前累计欠款（全部历史出货−收款，不随区间变化）；未加载时本地全量兜底
+    double localDebt = 0;
+    if (!_mLoaded) {
+      double s = 0, p = 0;
+      for (final sale in _sales) {
+        if (_clientId != null && '${sale['client_id']}' != _clientId) continue;
+        for (final it in ((sale['items'] as List?) ?? const []).cast<Map<String, dynamic>>()) {
+          s += Money.round((it['amount'] as num?)?.toDouble() ?? 0);
+        }
+      }
+      for (final pay in _payments) {
+        if (_clientId != null && '${pay['client_id']}' != _clientId) continue;
+        p += Money.round(((pay['amount'] as num?)?.toDouble() ?? 0) + ((pay['waived'] as num?)?.toDouble() ?? 0));
+      }
+      localDebt = s - p;
+    }
+    final debt = _mLoaded ? _mDebt : localDebt;
     final balance = _mLoaded ? _mBalance : localGross; // 结余 = 毛利（售出 − 成本，不含进货）
+    // 左侧区间显示：整月用「年份 + N月」原样式；自定义区间显示 年(起-止) + M.D-M.D
+    final sameMonthRange = rangeStart.year == rangeEnd.year && rangeStart.month == rangeEnd.month;
+    final fullMonthRange = sameMonthRange &&
+        rangeStart.day == 1 &&
+        rangeEnd.day == DateTime(rangeStart.year, rangeStart.month + 1, 0).day;
+    final yearLabel = rangeStart.year == rangeEnd.year
+        ? '${rangeStart.year}年'
+        : '${rangeStart.year}-${rangeEnd.year}年';
+    final bigLabel = fullMonthRange
+        ? '${rangeStart.month}月'
+        : '${rangeStart.month}.${rangeStart.day}-${rangeEnd.month}.${rangeEnd.day}';
 
     Widget col(String label, double value, Color color, {String? unit}) {
       return Expanded(
@@ -798,31 +887,38 @@ class _LedgerPageState extends State<LedgerPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          // 左侧：月份（点击切换）——与右侧统计同一行（对齐参考项目头部形态）
+          // 左侧：统计日期区间（点击选择 几月几日 到 几月几日；整月显示 年份+N月）
           InkWell(
             borderRadius: BorderRadius.circular(8),
-            onTap: _pickMonth,
+            onTap: _pickStatRange,
             child: Padding(
               padding: const EdgeInsets.only(right: 12),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  // 年月两层：上边年份、下边月份（对齐参考项目头部形态）
-                  Text('$y年',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.textSub)),
-                  const SizedBox(height: 1),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text('$m月',
-                          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: c.primary)),
-                      const SizedBox(width: 2),
-                      Icon(Icons.expand_more, size: 16, color: c.textSub),
-                    ],
-                  ),
-                  const SizedBox(height: 2),
-                  Text('点击切换', style: TextStyle(fontSize: 10, color: c.textSub)),
-                ],
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 136),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(yearLabel,
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.textSub)),
+                    const SizedBox(height: 1),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(bigLabel,
+                                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: c.primary)),
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(Icons.expand_more, size: 16, color: c.textSub),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(fullMonthRange ? '点击切换区间' : '自定义区间', style: TextStyle(fontSize: 10, color: c.textSub)),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1491,35 +1587,31 @@ class _LedgerPageState extends State<LedgerPage> {
   }) {
     final c = Theme.of(context).extension<TaozhuColors>()!;
     if (rows.isEmpty) {
-      return RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(48),
-              child: Column(
-                children: [
-                  const Icon(Icons.receipt_long_outlined, size: 40, color: Color(0xFFD0D5DD)),
-                  const SizedBox(height: 12),
-                  Text(emptyText, style: TextStyle(color: c.textSub)),
-                  if (emptyActionLabel != null) ...[
-                    const SizedBox(height: 16),
-                    FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: c.primary,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                      onPressed: onEmptyAction,
-                      icon: const Icon(Icons.add, size: 18),
-                      label: Text(emptyActionLabel),
+      return ListView(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(48),
+            child: Column(
+              children: [
+                const Icon(Icons.receipt_long_outlined, size: 40, color: Color(0xFFD0D5DD)),
+                const SizedBox(height: 12),
+                Text(emptyText, style: TextStyle(color: c.textSub)),
+                if (emptyActionLabel != null) ...[
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: c.primary,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                     ),
-                  ],
+                    onPressed: onEmptyAction,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text(emptyActionLabel),
+                  ),
                 ],
-              ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
     // 按日期分组（流水：日期组头 + 行）——按日期降序，最新日期在最上方
@@ -1530,39 +1622,36 @@ class _LedgerPageState extends State<LedgerPage> {
       final d = _date(r['happened_at']);
       (grouped[d] ??= []).add(r);
     }
-    return RefreshIndicator(
-      onRefresh: _load,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-        children: [
-          for (final e in grouped.entries) ...[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 14, 4, 2),
-              child: Row(
-                children: [
-                  Text(_weekday(e.key),
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: c.textMain,
-                      )),
-                  const Spacer(),
-                  Text(
-                    // 合计按"每笔舍入后累加"（与单笔显示一致）：digits=0/1 时原始浮点累加再舍入会与每笔金额对不上
-                    '${e.value.length} 笔 · 合计 ¥${fmtMoney(e.value.fold<double>(0, (s, r) => s + Money.round(amountOf(r))))}',
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+      children: [
+        for (final e in grouped.entries) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 14, 4, 2),
+            child: Row(
+              children: [
+                Text(_weekday(e.key),
                     style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: c.textSub,
-                    ),
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: c.textMain,
+                    )),
+                const Spacer(),
+                Text(
+                  // 合计按"每笔舍入后累加"（与单笔显示一致）：digits=0/1 时原始浮点累加再舍入会与每笔金额对不上
+                  '${e.value.length} 笔 · 合计 ¥${fmtMoney(e.value.fold<double>(0, (s, r) => s + Money.round(amountOf(r))))}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: c.textSub,
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-            for (final r in e.value) card(r),
-          ],
+          ),
+          for (final r in e.value) card(r),
         ],
-      ),
+      ],
     );
   }
 
@@ -1634,35 +1723,31 @@ class _LedgerPageState extends State<LedgerPage> {
       });
     }
     if (lines.isEmpty) {
-      return RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(48),
-              child: Column(
-                children: [
-                  const Icon(Icons.receipt_long_outlined, size: 40, color: Color(0xFFD0D5DD)),
-                  const SizedBox(height: 12),
-                  Text(emptyText, style: TextStyle(color: c.textSub)),
-                  const SizedBox(height: 16),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: c.primary,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    ),
-                    onPressed: () => Navigator.of(context)
-                        .push(MaterialPageRoute(builder: (_) => const SalePage()))
-                        .then((_) => _load()),
-                    icon: const Icon(Icons.add, size: 18),
-                    label: const Text('＋ 记一笔出货'),
+      return ListView(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(48),
+            child: Column(
+              children: [
+                const Icon(Icons.receipt_long_outlined, size: 40, color: Color(0xFFD0D5DD)),
+                const SizedBox(height: 12),
+                Text(emptyText, style: TextStyle(color: c.textSub)),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: c.primary,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                   ),
-                ],
-              ),
+                  onPressed: () => Navigator.of(context)
+                      .push(MaterialPageRoute(builder: (_) => const SalePage()))
+                      .then((_) => _load()),
+                  icon: const Icon(Icons.add, size: 18),
+                  label: const Text('＋ 记一笔出货'),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
     // 按行日期分组（日期降序：最新日期在最上方；同日按批次，第一批在最上方——用户定稿）。
@@ -1689,9 +1774,7 @@ class _LedgerPageState extends State<LedgerPage> {
     _groupDates = grouped.keys.toList(growable: false);
     return NotificationListener<ScrollNotification>(
       onNotification: _syncMonthWithScroll,
-      child: RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
+      child: ListView(
         controller: _flowCtrl,
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
         children: [
@@ -1731,7 +1814,6 @@ class _LedgerPageState extends State<LedgerPage> {
           ],
         ],
       ),
-    ),
     );
   }
 
